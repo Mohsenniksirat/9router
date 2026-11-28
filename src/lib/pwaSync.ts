@@ -1,0 +1,75 @@
+import { registerSW } from 'virtual:pwa-register';
+
+export interface PwaStatusState {
+  registered: boolean;
+  offlineReady: boolean;
+  needRefresh: boolean;
+}
+
+const PWA_STATUS_EVENT = '9router:pwa-status-changed';
+
+let state: PwaStatusState = {
+  registered: false,
+  offlineReady: false,
+  needRefresh: false,
+};
+
+let updateSwFn: ((reloadPage?: boolean) => Promise<void>) | null = null;
+let initialized = false;
+
+function emitStatus(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(PWA_STATUS_EVENT));
+  }
+}
+
+export function getPwaStatus(): PwaStatusState {
+  return { ...state };
+}
+
+export function subscribePwaStatus(listener: (next: PwaStatusState) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = () => listener(getPwaStatus());
+  window.addEventListener(PWA_STATUS_EVENT, handler);
+  return () => window.removeEventListener(PWA_STATUS_EVENT, handler);
+}
+
+/**
+ * Registers the VitePWA Workbox service worker so the application shell and
+ * static assets remain cached and functional offline.
+ */
+export function initPwaServiceWorker(): void {
+  if (initialized || typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+    return;
+  }
+  initialized = true;
+
+  try {
+    updateSwFn = registerSW({
+      immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        state = { ...state, registered: Boolean(registration) };
+        emitStatus();
+      },
+      onOfflineReady() {
+        state = { ...state, registered: true, offlineReady: true };
+        emitStatus();
+      },
+      onNeedRefresh() {
+        state = { ...state, needRefresh: true };
+        emitStatus();
+      },
+      onRegisterError() {
+        // Keep app running normally if SW registration is unavailable in a restricted WebView
+      },
+    });
+  } catch {
+    // Fallback gracefully if virtual:pwa-register is unavailable
+  }
+}
+
+export async function applyPwaUpdate(): Promise<void> {
+  if (updateSwFn) {
+    await updateSwFn(true);
+  }
+}

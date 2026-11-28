@@ -64,6 +64,7 @@ import type {
   UsageRecord,
   WorkspaceNode,
 } from '../types';
+import { useSpeechToText } from '../hooks/useSpeechToText';
 import { addRecentModelUsage } from '../lib/modelPickerState';
 import { DiffViewer } from './DiffViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -284,6 +285,15 @@ export const AgentView: React.FC<AgentViewProps> = ({
     setToast(msg);
     setTimeout(() => setToast(null), 2600);
   };
+
+  // Browser Web Speech API voice-to-text for prompt entry
+  const speech = useSpeechToText({
+    language,
+    onFinalTranscript: (transcript) => {
+      setInput((prev) => (prev.trim() ? `${prev.trimEnd()} ${transcript}` : transcript));
+    },
+    onError: (msg) => showToast(msg),
+  });
 
   const activeRouteLabel = useMemo(() => {
     if (activeRoute.type === 'combo') {
@@ -543,6 +553,9 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
   };
 
   const handleSend = async (overrideText?: string) => {
+    if (speech.isListening) {
+      speech.stop();
+    }
     const text = (overrideText ?? input).trim();
     if ((!text && attachments.length === 0) || isBusy) return;
 
@@ -996,6 +1009,12 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
   };
 
   const handleToggleVoiceRecord = async () => {
+    // Primary path: browser Web Speech API voice-to-text for instant prompt entry
+    if (speech.isSupported) {
+      speech.toggle();
+      return;
+    }
+
     if (isRecording && mediaRecorderRef.current) {
       mediaRecorderRef.current.stop();
       setIsRecording(false);
@@ -1538,10 +1557,33 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               </div>
             )}
 
-            {(isRecording || isTranscribing) && (
-              <div className="mb-2 px-3.5 py-2 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium flex items-center justify-between">
-                <span>{isRecording ? t.agent.recording : t.agent.transcribing}</span>
-                {isTranscribing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {(speech.isListening || isRecording || isTranscribing) && (
+              <div className="mb-2 px-3.5 py-2 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {(speech.isListening || isRecording) && (
+                    <span className="h-2 w-2 rounded-full bg-red-500 animate-pulse shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {speech.isListening
+                      ? speech.interimTranscript
+                        ? `${t.agent.voiceListening}: ${speech.interimTranscript}`
+                        : t.agent.voiceListening
+                      : isRecording
+                        ? t.agent.recording
+                        : t.agent.transcribing}
+                  </span>
+                </div>
+                {isTranscribing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : speech.isListening ? (
+                  <button
+                    type="button"
+                    onClick={speech.stop}
+                    className="px-2 py-0.5 rounded-lg bg-red-500 text-white text-[11px] font-semibold shrink-0"
+                  >
+                    {t.agent.stop}
+                  </button>
+                ) : null}
               </div>
             )}
 
@@ -1581,16 +1623,33 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   <button
                     type="button"
                     onClick={handleToggleVoiceRecord}
-                    disabled={!canTranscribe && !isRecording}
-                    aria-label={canTranscribe || isRecording ? t.agent.recordVoice : t.agent.micUnavailable}
-                    title={canTranscribe || isRecording ? t.agent.recordVoice : t.agent.micUnavailable}
+                    disabled={!speech.isSupported && !canTranscribe && !isRecording}
+                    aria-pressed={speech.isListening || isRecording}
+                    aria-label={
+                      speech.isListening || isRecording
+                        ? t.agent.voiceStop
+                        : speech.isSupported || canTranscribe
+                          ? t.agent.recordVoice
+                          : t.agent.micUnavailable
+                    }
+                    title={
+                      speech.isListening || isRecording
+                        ? t.agent.voiceStop
+                        : speech.isSupported || canTranscribe
+                          ? t.agent.recordVoice
+                          : t.agent.micUnavailable
+                    }
                     className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
-                      isRecording
+                      speech.isListening || isRecording
                         ? 'bg-red-500 text-white'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]'
                     }`}
                   >
-                    {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                    {speech.isListening || isRecording ? (
+                      <MicOff className="w-5 h-5" />
+                    ) : (
+                      <Mic className="w-5 h-5" />
+                    )}
                   </button>
                   <button
                     type="button"

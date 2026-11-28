@@ -155,7 +155,22 @@ export function loadProviders(): ProviderConfig[] {
   if (!list.length || !list.some((p) => p.id === 'builtin-gemini')) {
     return [...getDefaultProviders(), ...list.filter((p) => p.id !== 'builtin-gemini')];
   }
-  return list;
+  const defaultGemini = getDefaultProviders()[0];
+  return list.map((p) => {
+    if (p.id !== 'builtin-gemini') return p;
+    const cleanedModels = p.models.filter((m) => m !== 'gemini-4-hydrogen');
+    const models = cleanedModels.length > 0 ? cleanedModels : defaultGemini.models;
+    const defaultModel =
+      !p.defaultModel || p.defaultModel === 'gemini-4-hydrogen'
+        ? models[0] || defaultGemini.defaultModel
+        : p.defaultModel;
+    return {
+      ...p,
+      name: p.name === '9Router Gemini (Built-in)' ? defaultGemini.name : p.name,
+      models,
+      defaultModel,
+    };
+  });
 }
 
 export function saveProviders(providers: ProviderConfig[]): void {
@@ -164,7 +179,13 @@ export function saveProviders(providers: ProviderConfig[]): void {
 
 export function loadCombos(): ComboConfig[] {
   const list = safeParse<ComboConfig[]>(KEYS.combos, []);
-  return list.length ? list : getDefaultCombos();
+  if (!list.length) return getDefaultCombos();
+  return list.map((combo) => ({
+    ...combo,
+    tiers: combo.tiers.map((tier) =>
+      tier.model === 'gemini-4-hydrogen' ? { ...tier, model: 'gemini-2.5-flash' } : tier
+    ),
+  }));
 }
 
 export function saveCombos(combos: ComboConfig[]): void {

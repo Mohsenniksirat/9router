@@ -787,7 +787,10 @@ export default function App() {
         })}
       </nav>
 
-      <OfflineIndicator language={settings.language} />
+      <OfflineIndicator
+        language={settings.language}
+        onWorkspaceSynced={refreshWorkspace}
+      />
 
       {/* Non-Destructive Workspace Root Switch Confirmation Dialog */}
       {pendingRootSwitch && (

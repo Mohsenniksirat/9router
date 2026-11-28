@@ -23,6 +23,17 @@ import {
   type WorkspaceBackend,
   type WorkspaceRootInfo,
 } from './workspaceStorage';
+import {
+  clearOfflineFileQueue,
+  enqueueFileOperation,
+  flushOfflineFileQueue,
+  isDeviceOnline,
+  listQueuedFileOperations,
+  removeQueuedFileOperation,
+  subscribeOfflineQueue,
+  type FlushQueueResult,
+  type QueuedFileOperation,
+} from './offlineFileQueue';
 
 export {
   activateSafWorkspaceRoot,
@@ -45,6 +56,13 @@ export {
   type NativeMigrationStatus,
   type WorkspaceBackend,
   type WorkspaceRootInfo,
+  clearOfflineFileQueue,
+  enqueueFileOperation,
+  listQueuedFileOperations,
+  removeQueuedFileOperation,
+  subscribeOfflineQueue,
+  type FlushQueueResult,
+  type QueuedFileOperation,
 };
 
 export async function ensureStarterWorkspace(): Promise<void> {
@@ -60,11 +78,36 @@ export async function getWorkspaceNode(rawPath: string): Promise<WorkspaceNode |
 }
 
 export async function putWorkspaceNode(node: WorkspaceNode): Promise<WorkspaceNode> {
-  return getWorkspaceBackend().putNode(node);
+  const saved = await getWorkspaceBackend().putNode(node);
+  if (!isDeviceOnline()) {
+    enqueueFileOperation({
+      kind: saved.kind === 'folder' ? 'mkdir' : 'write',
+      path: saved.path,
+      content: saved.kind === 'file' ? saved.content : undefined,
+      mimeType: saved.mimeType,
+    });
+  }
+  return saved;
 }
 
 export async function deleteWorkspaceNode(rawPath: string): Promise<void> {
-  return getWorkspaceBackend().deleteNode(rawPath);
+  const safePath = normalizeWorkspacePathStrict(rawPath);
+  await getWorkspaceBackend().deleteNode(safePath);
+  if (!isDeviceOnline()) {
+    enqueueFileOperation({
+      kind: 'delete',
+      path: safePath,
+    });
+  }
+}
+
+export async function flushPendingWorkspaceFileOps(
+  onlyOperationId?: string
+): Promise<FlushQueueResult> {
+  return flushOfflineFileQueue(getWorkspaceBackend(), {
+    onlyOperationId,
+    mirrorWrite: mirrorWriteToConnectedDirectory,
+  });
 }
 
 export async function saveCheckpoint(cp: FileCheckpoint): Promise<void> {
@@ -184,6 +227,13 @@ export async function moveWorkspaceNode(rawSrc: string, rawDst: string): Promise
     });
   }
   await backend.deleteNode(srcPath);
+  if (!isDeviceOnline()) {
+    enqueueFileOperation({
+      kind: 'move',
+      path: srcPath,
+      targetPath: dstPath,
+    });
+  }
   return dstPath;
 }
 

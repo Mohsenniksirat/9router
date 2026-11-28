@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, CornerDownLeft, Terminal, Trash2, X } from 'lucide-react';
 import { getCopy } from '../i18n';
+import { enqueueFileOperation, isDeviceOnline } from '../lib/offlineFileQueue';
 import { executeShellCommand } from '../lib/shellCommands';
 import { getWorkspaceBackend } from '../lib/workspaceDb';
 import type { AppLanguage } from '../types';
@@ -74,7 +75,40 @@ export const FilesConsoleSheet: React.FC<FilesConsoleSheetProps> = ({
     setHistoryIdx(-1);
 
     try {
-      const result = await executeShellCommand(trimmed, cwd, getWorkspaceBackend());
+      const activeBackend = getWorkspaceBackend();
+      const cliBackend = isDeviceOnline()
+        ? activeBackend
+        : {
+            mode: activeBackend.mode,
+            rootLabel: activeBackend.rootLabel,
+            ensureStarterWorkspace: () => activeBackend.ensureStarterWorkspace(),
+            listAllNodes: () => activeBackend.listAllNodes(),
+            getNode: (p: string) => activeBackend.getNode(p),
+            saveCheckpoint: (cp: Parameters<typeof activeBackend.saveCheckpoint>[0]) =>
+              activeBackend.saveCheckpoint(cp),
+            listCheckpoints: () => activeBackend.listCheckpoints(),
+            restoreCheckpoint: (cp: Parameters<typeof activeBackend.restoreCheckpoint>[0]) =>
+              activeBackend.restoreCheckpoint(cp),
+            async putNode(node: Parameters<typeof activeBackend.putNode>[0]) {
+              const saved = await activeBackend.putNode(node);
+              enqueueFileOperation({
+                kind: saved.kind === 'folder' ? 'mkdir' : 'write',
+                path: saved.path,
+                content: saved.kind === 'file' ? saved.content : undefined,
+                mimeType: saved.mimeType,
+              });
+              return saved;
+            },
+            async deleteNode(rawPath: string) {
+              await activeBackend.deleteNode(rawPath);
+              enqueueFileOperation({
+                kind: 'delete',
+                path: rawPath,
+              });
+            },
+          };
+
+      const result = await executeShellCommand(trimmed, cwd, cliBackend);
 
       if (result.cwd !== cwd) {
         onCwdChange(result.cwd);
