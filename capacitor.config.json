@@ -2,7 +2,11 @@
   "appId": "com.mohsenniksirat.ninerouter",
   "appName": "9Router Android",
   "webDir": "dist",
-  "bundledWebRuntime": false,
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  },
   "android": {
     "allowMixedContent": false,
     "captureInput": true,

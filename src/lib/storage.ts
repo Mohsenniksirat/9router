@@ -61,6 +61,13 @@ export const PROVIDER_PRESETS: Array<{
     notes: 'Official OpenAI API endpoint',
   },
   {
+    name: 'Google Gemini (API Key)',
+    kind: 'openai-compat',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+    notes: 'Direct Google Gemini OpenAI-compatible endpoint (works standalone in APK)',
+  },
+  {
     name: 'Cloudflare Worker (9router-cf-bot)',
     kind: 'cloudflare-worker',
     baseUrl: 'https://your-worker.workers.dev/v1',

@@ -34,6 +34,7 @@ import {
   READ_ONLY_TOOLS,
   type PreparedMutation,
 } from '../lib/agentTools';
+import { dispatchRouterChat, hasLocalBackend } from '../lib/clientRouter';
 import { decryptSecret } from '../lib/cryptoVault';
 import {
   exportWorkspaceAsZip,
@@ -646,35 +647,19 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         if (abortRef.current) break;
 
         const targets = await buildTargetsForRequest();
-        const res = await fetch('/api/router/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            targets,
-            messages: apiMessages,
-            systemInstruction: buildSystemInstruction(currentSession.agentMode),
-            agentMode: currentSession.agentMode,
-          }),
+        const data = await dispatchRouterChat({
+          targets,
+          messages: apiMessages,
+          systemInstruction: buildSystemInstruction(currentSession.agentMode),
+          agentMode: currentSession.agentMode,
+          language,
         });
-
-        const data = (await res.json()) as {
-          error?: string;
-          text?: string;
-          toolCalls?: ServerToolCall[];
-          rawModelParts?: unknown[];
-          providerId?: string;
-          providerName?: string;
-          model?: string;
-          latencyMs?: number;
-          usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
-          attempts?: RouteAttemptSummary[];
-        };
 
         if (data.attempts) {
           applyAttemptTelemetryToProviders(data.attempts);
         }
 
-        if (!res.ok) {
+        if (!data.ok) {
           const errText = data.error || 'Routing request failed';
           updateAssistantMessage((m) => ({
             ...m,
@@ -967,6 +952,15 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             reader.readAsDataURL(blob);
           });
           const audioBase64 = dataUrl.split(',')[1] || '';
+          const backendReady = await hasLocalBackend();
+          if (!backendReady) {
+            showToast(
+              language === 'fa'
+                ? 'تبدیل صوت به متن در حالت آفلاین APK در دسترس نیست؛ از تایپ صوتی کیبورد اندروید استفاده کنید.'
+                : 'Server audio transcription is unavailable in standalone APK; use Android keyboard voice typing.'
+            );
+            return;
+          }
           const res = await fetch('/api/audio/transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1031,13 +1025,13 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
 
       {/* Main Agent Column */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        {/* Compact Agent Control Bar (Model/Combo Selector + Plan/Build Mode + Checkpoints) */}
-        <div className="px-3 sm:px-5 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 overflow-x-auto">
-          <div className="flex items-center gap-2 shrink-0">
+        {/* Compact Agent Control Bar (Model/Combo Selector + Plan/Build Mode + History + Checkpoints) */}
+        <div className="px-3 sm:px-5 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setShowSessionsSheet(true)}
-              className="min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] whitespace-nowrap"
+              className="min-h-[38px] px-2.5 sm:px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] whitespace-nowrap shrink-0"
             >
               {t.agent.sessions} ({sessions.length})
             </button>
@@ -1045,7 +1039,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             <button
               type="button"
               onClick={() => setShowRouteSheet(true)}
-              className="inline-flex items-center gap-1.5 min-h-[40px] max-w-[200px] sm:max-w-[260px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors"
+              className="inline-flex items-center gap-1.5 min-h-[38px] max-w-[180px] sm:max-w-[260px] px-2.5 sm:px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors min-w-0"
             >
               <Layers className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
               <span className="truncate">{activeRouteLabel}</span>
@@ -1054,7 +1048,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           </div>
 
           {/* OpenCode / Antigravity Plan vs Build Mode Switch */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <div className="flex items-center p-0.5 rounded-xl bg-[var(--bg-surface-tonal)]">
               {(['plan', 'build', 'off'] as AgentMode[]).map((mode) => (
                 <button

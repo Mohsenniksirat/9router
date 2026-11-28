@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { getCopy } from '../i18n';
+import { dispatchDiscoverModels, dispatchProviderHealth } from '../lib/clientRouter';
 import { decryptSecret, encryptSecret, maskApiKey } from '../lib/cryptoVault';
 import { PROVIDER_PRESETS } from '../lib/storage';
 import type {
@@ -58,7 +59,10 @@ export const RouterView: React.FC<RouterViewProps> = ({
   const [newKeyInput, setNewKeyInput] = useState<Record<string, { label: string; key: string }>>({});
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [discoveringProvId, setDiscoveringProvId] = useState<string | null>(null);
-  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [providerStatus, setProviderStatus] = useState<
+    Record<string, { ok: boolean; text: string }>
+  >({});
 
   // Cloudflare Worker / Personal 9Router quick connect form
   const [gwName, setGwName] = useState('My 9Router Cloudflare Worker');
@@ -80,9 +84,9 @@ export const RouterView: React.FC<RouterViewProps> = ({
     },
   ]);
 
-  const notify = (msg: string) => {
-    setFeedbackMsg(msg);
-    setTimeout(() => setFeedbackMsg(null), 3500);
+  const notify = (text: string, ok = true) => {
+    setFeedbackMsg({ text, ok });
+    setTimeout(() => setFeedbackMsg(null), 4200);
   };
 
   const applyPreset = (preset: (typeof PROVIDER_PRESETS)[number]) => {
@@ -105,7 +109,10 @@ export const RouterView: React.FC<RouterViewProps> = ({
         const obj = JSON.parse(provHeaders);
         if (obj && typeof obj === 'object') parsedHeaders = obj;
       } catch {
-        notify(language === 'fa' ? 'فرمت JSON هدرها معتبر نیست' : 'Invalid JSON in custom headers');
+        notify(
+          language === 'fa' ? 'فرمت JSON هدرها معتبر نیست' : 'Invalid JSON in custom headers',
+          false
+        );
         return;
       }
     }
@@ -187,43 +194,34 @@ export const RouterView: React.FC<RouterViewProps> = ({
     keyEntry?: ProviderKeyEntry
   ) => {
     const pingId = keyEntry ? keyEntry.id : provider.id;
+    const effectiveKey = keyEntry ?? provider.keys.find((k) => k.enabled);
     setTestingKeyId(pingId);
     try {
-      const apiKey = keyEntry ? await decryptSecret(keyEntry.encryptedKey) : undefined;
-      const res = await fetch('/api/router/health', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: provider.kind,
-          baseUrl: provider.baseUrl,
-          apiKey,
-          customHeaders: provider.customHeaders,
-          model: provider.defaultModel,
-        }),
+      const apiKey = effectiveKey ? await decryptSecret(effectiveKey.encryptedKey) : undefined;
+      const data = await dispatchProviderHealth({
+        kind: provider.kind,
+        baseUrl: provider.baseUrl,
+        apiKey,
+        customHeaders: provider.customHeaders,
+        model: provider.defaultModel,
+        language,
       });
-      const data = (await res.json()) as {
-        ok: boolean;
-        latencyMs: number;
-        status: number;
-        message: string;
-        models?: string[];
-      };
 
       onUpdateProviders(
         providers.map((p) => {
           if (p.id !== provider.id) return p;
           const mergedModels =
             data.models && data.models.length > 0
-              ? Array.from(new Set([...p.models, ...data.models])).slice(0, 60)
+              ? Array.from(new Set([...data.models, ...p.models])).slice(0, 80)
               : p.models;
-          if (!keyEntry) {
+          if (!effectiveKey) {
             return { ...p, models: mergedModels };
           }
           return {
             ...p,
             models: mergedModels,
             keys: p.keys.map((k) =>
-              k.id === keyEntry.id
+              k.id === effectiveKey.id
                 ? {
                     ...k,
                     healthStatus: data.ok
@@ -241,9 +239,19 @@ export const RouterView: React.FC<RouterViewProps> = ({
         })
       );
 
-      notify(`${provider.name}: ${data.message} (${data.latencyMs}ms)`);
+      const summary = `${data.message}${data.latencyMs ? ` (${data.latencyMs}ms)` : ''}`;
+      setProviderStatus((prev) => ({
+        ...prev,
+        [provider.id]: { ok: data.ok, text: summary },
+      }));
+      notify(`${provider.name}: ${summary}`, data.ok);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Ping failed');
+      const msg = err instanceof Error ? err.message : 'Ping failed';
+      setProviderStatus((prev) => ({
+        ...prev,
+        [provider.id]: { ok: false, text: msg },
+      }));
+      notify(`${provider.name}: ${msg}`, false);
     } finally {
       setTestingKeyId(null);
     }
@@ -254,39 +262,54 @@ export const RouterView: React.FC<RouterViewProps> = ({
     try {
       const firstKey = provider.keys.find((k) => k.enabled);
       const apiKey = firstKey ? await decryptSecret(firstKey.encryptedKey) : undefined;
-      const res = await fetch('/api/router/models', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: provider.kind,
-          baseUrl: provider.baseUrl,
-          apiKey,
-          customHeaders: provider.customHeaders,
-        }),
+      const data = await dispatchDiscoverModels({
+        kind: provider.kind,
+        baseUrl: provider.baseUrl,
+        apiKey,
+        customHeaders: provider.customHeaders,
+        language,
       });
-      const data = (await res.json()) as { models?: string[]; error?: string; latencyMs?: number };
-      if (!res.ok || !data.models?.length) {
-        notify(data.error || 'No models returned');
+
+      if (!data.ok || !data.models.length) {
+        const errText =
+          data.error || (language === 'fa' ? 'مدلی دریافت نشد' : 'No models returned');
+        setProviderStatus((prev) => ({
+          ...prev,
+          [provider.id]: { ok: false, text: errText },
+        }));
+        notify(`${provider.name}: ${errText}`, false);
         return;
       }
+
       onUpdateProviders(
         providers.map((p) =>
           p.id === provider.id
             ? {
                 ...p,
-                models: Array.from(new Set([...data.models!, ...p.models])).slice(0, 80),
-                defaultModel: data.models![0] || p.defaultModel,
+                models: Array.from(new Set([...data.models, ...p.models])).slice(0, 100),
+                defaultModel: data.models.includes(p.defaultModel)
+                  ? p.defaultModel
+                  : data.models[0] || p.defaultModel,
               }
             : p
         )
       );
-      notify(
+      const okMsg =
         language === 'fa'
-          ? `${data.models.length} مدل از ${provider.name} کشف شد`
-          : `Discovered ${data.models.length} models from ${provider.name}`
-      );
+          ? `${data.models.length} مدل از ${provider.name} کشف شد (${data.latencyMs}ms)`
+          : `Discovered ${data.models.length} models from ${provider.name} (${data.latencyMs}ms)`;
+      setProviderStatus((prev) => ({
+        ...prev,
+        [provider.id]: { ok: true, text: okMsg },
+      }));
+      notify(okMsg, true);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Model discovery failed');
+      const msg = err instanceof Error ? err.message : 'Model discovery failed';
+      setProviderStatus((prev) => ({
+        ...prev,
+        [provider.id]: { ok: false, text: msg },
+      }));
+      notify(`${provider.name}: ${msg}`, false);
     } finally {
       setDiscoveringProvId(null);
     }
@@ -298,21 +321,12 @@ export const RouterView: React.FC<RouterViewProps> = ({
     setGwBusy(true);
     try {
       const cleanUrl = gwUrl.trim().replace(/\/+$/, '');
-      const res = await fetch('/api/router/health', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kind: 'cloudflare-worker',
-          baseUrl: cleanUrl,
-          apiKey: gwToken.trim() || undefined,
-        }),
+      const data = await dispatchProviderHealth({
+        kind: 'cloudflare-worker',
+        baseUrl: cleanUrl,
+        apiKey: gwToken.trim() || undefined,
+        language,
       });
-      const data = (await res.json()) as {
-        ok: boolean;
-        latencyMs: number;
-        message: string;
-        models?: string[];
-      };
 
       const discoveredModels =
         data.models && data.models.length > 0 ? data.models : ['auto'];
@@ -353,14 +367,12 @@ export const RouterView: React.FC<RouterViewProps> = ({
         providerId: created.id,
         model: created.defaultModel,
       });
-      notify(
-        `${created.name}: ${data.message} (${data.latencyMs}ms)`
-      );
+      notify(`${created.name}: ${data.message} (${data.latencyMs}ms)`, data.ok);
       setGwUrl('');
       setGwToken('');
       setSubTab('providers');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Connection failed');
+      notify(err instanceof Error ? err.message : 'Connection failed', false);
     } finally {
       setGwBusy(false);
     }
@@ -432,8 +444,23 @@ export const RouterView: React.FC<RouterViewProps> = ({
         </div>
 
         {feedbackMsg && (
-          <div className="px-4 py-3 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] text-sm font-medium">
-            {feedbackMsg}
+          <div
+            role="status"
+            className={`fixed bottom-20 lg:bottom-6 inset-x-4 sm:inset-x-auto sm:end-6 sm:max-w-md z-40 px-4 py-3 rounded-2xl border shadow-xl text-xs sm:text-sm font-medium flex items-center justify-between gap-3 ${
+              feedbackMsg.ok
+                ? 'bg-[var(--bg-surface)] border-[var(--accent)] text-[var(--text-primary)]'
+                : 'bg-red-950/95 border-red-500/40 text-red-100'
+            }`}
+          >
+            <span className="break-words">{feedbackMsg.text}</span>
+            <button
+              type="button"
+              onClick={() => setFeedbackMsg(null)}
+              aria-label={t.common.close}
+              className="p-1 rounded-lg opacity-75 hover:opacity-100 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 
@@ -605,6 +632,18 @@ export const RouterView: React.FC<RouterViewProps> = ({
                       </div>
                     </div>
 
+                    {providerStatus[provider.id] && (
+                      <div
+                        className={`px-3.5 py-2 rounded-xl text-xs font-medium break-words ${
+                          providerStatus[provider.id].ok
+                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                            : 'bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20'
+                        }`}
+                      >
+                        {providerStatus[provider.id].text}
+                      </div>
+                    )}
+
                     {/* External Provider Key Pool (Never rendered for server-managed Built-in Gemini) */}
                     {!isBuiltIn && (
                       <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
@@ -698,6 +737,11 @@ export const RouterView: React.FC<RouterViewProps> = ({
                                       {k.lastLatencyMs !== undefined && ` · ${k.lastLatencyMs} ms`}
                                       {` · ${k.usageCount} req`}
                                     </div>
+                                    {k.lastError && (
+                                      <div className="text-[11px] text-red-500 break-words" dir="ltr">
+                                        {k.lastError}
+                                      </div>
+                                    )}
                                   </div>
 
                                   <div className="flex items-center gap-1.5">
