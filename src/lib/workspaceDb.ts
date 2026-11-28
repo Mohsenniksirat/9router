@@ -2,33 +2,49 @@ import { Capacitor } from '@capacitor/core';
 import JSZip from 'jszip';
 import type { FileCheckpoint, WorkspaceNode } from '../types';
 import {
+  activateSafWorkspaceRoot,
   checkPendingNativeMigration,
+  copyWorkspaceBetweenBackends,
   dismissNativeWorkspaceMigration,
   getWorkspaceBackend,
+  getWorkspaceRootInfo,
   importNativePickedFiles,
   inferMimeType,
   isNativeWorkspace,
   NATIVE_WORKSPACE_ROOT,
   normalizeWorkspacePathStrict,
+  pickSafWorkspaceFolder,
+  resetToDefaultWorkspaceRoot,
+  resolveSafRelativePath,
   runNativeWorkspaceMigration,
+  verifySafWorkspaceGrant,
   WorkspacePathError,
   type NativeMigrationStatus,
   type WorkspaceBackend,
+  type WorkspaceRootInfo,
 } from './workspaceStorage';
 
 export {
+  activateSafWorkspaceRoot,
   checkPendingNativeMigration,
+  copyWorkspaceBetweenBackends,
   dismissNativeWorkspaceMigration,
   getWorkspaceBackend,
+  getWorkspaceRootInfo,
   importNativePickedFiles,
   inferMimeType,
   isNativeWorkspace,
   NATIVE_WORKSPACE_ROOT,
   normalizeWorkspacePathStrict as normalizeWorkspacePath,
+  pickSafWorkspaceFolder,
+  resetToDefaultWorkspaceRoot,
+  resolveSafRelativePath,
   runNativeWorkspaceMigration,
+  verifySafWorkspaceGrant,
   WorkspacePathError,
   type NativeMigrationStatus,
   type WorkspaceBackend,
+  type WorkspaceRootInfo,
 };
 
 export async function ensureStarterWorkspace(): Promise<void> {
@@ -76,6 +92,99 @@ export async function exportWorkspaceAsZip(): Promise<Blob> {
     }
   }
   return zip.generateAsync({ type: 'blob' });
+}
+
+export async function exportSelectedNodesAsZip(selectedPaths: string[]): Promise<Blob> {
+  const zip = new JSZip();
+  const all = await listAllWorkspaceNodes();
+  const normalizedSelected = new Set(
+    selectedPaths
+      .map((p) => {
+        try {
+          return normalizeWorkspacePathStrict(p);
+        } catch {
+          return '';
+        }
+      })
+      .filter((p) => p && p !== '/')
+  );
+
+  for (const node of all) {
+    const included = Array.from(normalizedSelected).some(
+      (sel) => node.path === sel || node.path.startsWith(`${sel}/`)
+    );
+    if (!included) continue;
+    const rel = node.path.replace(/^\/+/, '');
+    if (!rel) continue;
+    if (node.kind === 'folder') {
+      zip.folder(rel);
+    } else {
+      zip.file(rel, node.content);
+    }
+  }
+  return zip.generateAsync({ type: 'blob' });
+}
+
+/**
+ * Renames or moves a file or folder (recursively) on the active WorkspaceBackend.
+ * Rejects root operations and moving a folder into itself.
+ */
+export async function moveWorkspaceNode(rawSrc: string, rawDst: string): Promise<string> {
+  const srcPath = normalizeWorkspacePathStrict(rawSrc);
+  const dstPath = normalizeWorkspacePathStrict(rawDst);
+  if (srcPath === '/' || dstPath === '/') {
+    throw new WorkspacePathError('Cannot move workspace root.');
+  }
+  if (srcPath === dstPath) return dstPath;
+
+  const backend = getWorkspaceBackend();
+  const all = await backend.listAllNodes();
+  const srcNode = all.find((n) => n.path === srcPath);
+  if (!srcNode) {
+    throw new Error(`Source not found: ${srcPath}`);
+  }
+  if (srcNode.kind === 'folder' && dstPath.startsWith(`${srcPath}/`)) {
+    throw new WorkspacePathError(`Cannot move folder "${srcPath}" into itself.`);
+  }
+
+  if (srcNode.kind === 'file') {
+    await backend.putNode({
+      ...srcNode,
+      path: dstPath,
+      name: dstPath.split('/').pop() || dstPath,
+      mimeType: inferMimeType(dstPath),
+      updatedAt: Date.now(),
+    });
+    await backend.deleteNode(srcPath);
+    return dstPath;
+  }
+
+  const subtree = all.filter(
+    (n) => n.path === srcPath || n.path.startsWith(`${srcPath}/`)
+  );
+  for (const folder of subtree.filter((n) => n.kind === 'folder')) {
+    const suffix = folder.path.slice(srcPath.length);
+    const nextPath = normalizeWorkspacePathStrict(`${dstPath}${suffix}`);
+    await backend.putNode({
+      ...folder,
+      path: nextPath,
+      name: nextPath.split('/').pop() || nextPath,
+      updatedAt: Date.now(),
+    });
+  }
+  for (const file of subtree.filter((n) => n.kind === 'file')) {
+    const suffix = file.path.slice(srcPath.length);
+    const nextPath = normalizeWorkspacePathStrict(`${dstPath}${suffix}`);
+    await backend.putNode({
+      ...file,
+      path: nextPath,
+      name: nextPath.split('/').pop() || nextPath,
+      mimeType: inferMimeType(nextPath),
+      updatedAt: Date.now(),
+    });
+  }
+  await backend.deleteNode(srcPath);
+  return dstPath;
 }
 
 export async function importBrowserFiles(fileList: FileList): Promise<number> {

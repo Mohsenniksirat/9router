@@ -4,6 +4,16 @@ All notable changes to **9Router Android** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.5] - Draft (Stage 5: Searchable Models, Keep-Alive Tabs, SAF Workspace, File Manager & CLI Console)
+
+### Added
+- **Shared Searchable Model Picker (`SearchableModelPicker`, `src/lib/modelPickerState.ts`)**: Replaced plain model dropdowns and lists across `RouterView` (provider default model + combo tiers) and `AgentView` (route sheet) with one shared searchable picker featuring live case-insensitive substring filtering across model ID and display name, per-provider persisted Favourites (star/pin), a persisted Recent group (last 5 models actually used), and the full fetched list below.
+- **Keep-Alive Tabs & Background Run Indicator (`src/App.tsx`)**: Main tabs (`Agent`, `Files`, `Router`, `Stats`) now stay mounted once first visited and hide via CSS (`hidden`), preventing tab switches from aborting in-flight streams or agent tool loops. Added a subtle pulsing indicator on the Agent tab button while a run is active.
+- **Android SAF User-Picked Workspace Folder (`SafTreeWorkspaceBackend` via `@daniele-rolli/capacitor-scoped-storage`)**: Added a third `WorkspaceBackend` implementation supporting `ACTION_OPEN_DOCUMENT_TREE` with persistable URI permissions (`takePersistableUriPermission`), exposed via "Choose workspace folder" in both Files and Settings, with non-destructive file-copy switching, startup grant verification, re-pick banner fallback if a grant is revoked, and honest Android SAF scope copy. `Documents/9Router` remains the default root.
+- **Full File Manager & Highlighted Code Editor (`FilesView`, `HighlightedCodeEditor`)**: Added breadcrumb folder navigation, persisted sorting (name/date/size), detailed rows (type icon, size or folder item count, modified date), multi-select with batch Delete, Share (`shareMultipleWorkspaceFiles`), and ZIP export (`exportSelectedNodesAsZip`), per-item Rename, Move (cut → paste), and Properties sheet (including line/word counts for text files). Upgraded the editor with line numbers, monospace typography, and live syntax highlighting reusing `CodeSyntaxHighlighter` with zero duplication.
+- **Workspace CLI Console (`FilesConsoleSheet`, `src/lib/shellCommands.ts`)**: Added a toggleable bottom-sheet CLI console with command history (`ArrowUp`/`ArrowDown`) supporting `ls`, `cd`, `pwd`, `cat`, `head -n N`, `touch`, `mkdir`, `rm`, `mv`, `cp`, `find`, `grep`, `clear`, and `help` against the active workspace backend with immediate UI synchronization.
+- **Expanded Unit Tests**: Added `tests/modelPicker.test.ts`, `tests/shellCommands.test.ts`, and `resolveSafRelativePath` coverage in `tests/workspaceStorage.test.ts`.
+
 ## [1.0.4] - Draft (Stage 4: Streaming Chat, Token-Budget History & Code Splitting)
 
 ### Added

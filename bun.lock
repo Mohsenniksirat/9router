@@ -11,6 +11,7 @@
         "@capacitor/filesystem": "^7",
         "@capacitor/share": "^7",
         "@capawesome/capacitor-file-picker": "^7",
+        "@daniele-rolli/capacitor-scoped-storage": "^0.1.0",
         "@google/genai": "^3.6.1",
         "@tailwindcss/vite": "^4.3.3",
         "@vitejs/plugin-react": "^6.1.1",
@@ -238,6 +239,8 @@
     "@capacitor/synapse": ["@capacitor/synapse@1.0.4", "", {}, "sha512-/C1FUo8/OkKuAT4nCIu/34ny9siNHr9qtFezu4kxm6GY1wNFxrCFWjfYx5C1tUhVGz3fxBABegupkpjXvjCHrw=="],
 
     "@capawesome/capacitor-file-picker": ["@capawesome/capacitor-file-picker@7.2.0", "", { "peerDependencies": { "@capacitor/core": ">=7.0.0" } }, "sha512-qUNa+Ypem575xSNiJwgiOaaHXzAHaxMtERySRIsIC0HggoCa11xGS3xEVtMooQ3fS0cDXfl4/17DYoHQtkDjXA=="],
+
+    "@daniele-rolli/capacitor-scoped-storage": ["@daniele-rolli/capacitor-scoped-storage@0.1.0", "", { "dependencies": { "@capacitor/cli": "^7.4.3" }, "peerDependencies": { "@capacitor/core": ">=7.0.0" } }, "sha512-VtfmJ4idtfH4EiYG5UIZk2NsDqa3S1maYyC2Io420xpMlvt3vniVS8OL63hmVDfzga7tYWEwDvZ+UzCYQi0IdA=="],
 
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.25.12", "", { "os": "aix", "cpu": "ppc64" }, "sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA=="],
 

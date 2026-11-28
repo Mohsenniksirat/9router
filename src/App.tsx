@@ -5,8 +5,10 @@
 
 import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   FolderCode,
+  FolderOpen,
   Globe,
   Info,
   Loader2,
@@ -56,13 +58,19 @@ import {
   saveUsageLogs,
 } from './lib/storage';
 import {
+  activateSafWorkspaceRoot,
   checkPendingNativeMigration,
   dismissNativeWorkspaceMigration,
   ensureStarterWorkspace,
+  getWorkspaceRootInfo,
   listAllWorkspaceNodes,
   listCheckpoints,
+  pickSafWorkspaceFolder,
+  resetToDefaultWorkspaceRoot,
   runNativeWorkspaceMigration,
+  verifySafWorkspaceGrant,
   type NativeMigrationStatus,
+  type WorkspaceRootInfo,
 } from './lib/workspaceDb';
 import type {
   ActiveRouteSelection,
@@ -79,6 +87,9 @@ import type {
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [activeTab, setActiveTab] = useState<AppTab>('agent');
+  // Stage 5: Keep-alive tabs — once visited, views stay mounted so tab switches never kill streams/agent loops
+  const [visitedTabs, setVisitedTabs] = useState<Set<AppTab>>(() => new Set(['agent']));
+  const [agentRunning, setAgentRunning] = useState(false);
   const [providers, setProviders] = useState<ProviderConfig[]>(() => loadProviders());
   const [combos, setCombos] = useState<ComboConfig[]>(() => loadCombos());
   const [activeRoute, setActiveRoute] = useState<ActiveRouteSelection>(() =>
@@ -109,7 +120,29 @@ export default function App() {
   const [pendingMigration, setPendingMigration] = useState<NativeMigrationStatus | null>(null);
   const [migratingWorkspace, setMigratingWorkspace] = useState(false);
 
+  // Stage 5: Active SAF/default workspace root state + non-destructive root switch dialog
+  const [workspaceRootInfo, setWorkspaceRootInfo] = useState<WorkspaceRootInfo>(() =>
+    getWorkspaceRootInfo()
+  );
+  const [pendingRootSwitch, setPendingRootSwitch] = useState<
+    | { kind: 'saf'; folder: { id: string; name: string } }
+    | { kind: 'default' }
+    | null
+  >(null);
+  const [switchingWorkspaceRoot, setSwitchingWorkspaceRoot] = useState(false);
+  const [workspaceSwitchNotice, setWorkspaceSwitchNotice] = useState<string | null>(null);
+
   const t = getCopy(settings.language);
+
+  const selectTab = useCallback((tab: AppTab) => {
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) return prev;
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+    setActiveTab(tab);
+  }, []);
 
   // Sync HTML dir, lang, dark class, Material You seed, and mobile theme-color meta
   useEffect(() => {
@@ -163,8 +196,15 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
+        const verified = await verifySafWorkspaceGrant();
+        if (!cancelled) {
+          setWorkspaceRootInfo(verified);
+        }
         await ensureStarterWorkspace();
         await refreshWorkspace();
+        if (!cancelled) {
+          setWorkspaceRootInfo(getWorkspaceRootInfo());
+        }
         const mig = await checkPendingNativeMigration();
         if (!cancelled && mig.pending) {
           setPendingMigration(mig);
@@ -177,6 +217,59 @@ export default function App() {
       cancelled = true;
     };
   }, [refreshWorkspace]);
+
+  const handleChooseWorkspaceFolder = useCallback(async () => {
+    try {
+      const picked = await pickSafWorkspaceFolder();
+      if (!picked) return;
+      setPendingRootSwitch({ kind: 'saf', folder: picked });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('cancel')) {
+        setWorkspaceSwitchNotice(msg);
+        setTimeout(() => setWorkspaceSwitchNotice(null), 4200);
+      }
+    }
+  }, []);
+
+  const handleResetWorkspaceFolder = useCallback(() => {
+    setPendingRootSwitch({ kind: 'default' });
+  }, []);
+
+  const handleConfirmRootSwitch = async (copyExistingFiles: boolean) => {
+    if (!pendingRootSwitch || switchingWorkspaceRoot) return;
+    setSwitchingWorkspaceRoot(true);
+    try {
+      const result =
+        pendingRootSwitch.kind === 'saf'
+          ? await activateSafWorkspaceRoot(pendingRootSwitch.folder, {
+              copyExisting: copyExistingFiles,
+            })
+          : await resetToDefaultWorkspaceRoot({ copyExisting: copyExistingFiles });
+
+      setWorkspaceRootInfo(result.info);
+
+      if (copyExistingFiles && result.failed > 0) {
+        setWorkspaceSwitchNotice(
+          settings.language === 'fa'
+            ? `${result.copied} فایل کپی شد (${result.failed} مورد با خطا مواجه شد).`
+            : `Copied ${result.copied} file(s) (${result.failed} failed).`
+        );
+        setTimeout(() => setWorkspaceSwitchNotice(null), 4500);
+      } else if (!copyExistingFiles && pendingRootSwitch.kind === 'default') {
+        await ensureStarterWorkspace();
+      }
+
+      await refreshWorkspace();
+      setPendingRootSwitch(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setWorkspaceSwitchNotice(msg);
+      setTimeout(() => setWorkspaceSwitchNotice(null), 4500);
+    } finally {
+      setSwitchingWorkspaceRoot(false);
+    }
+  };
 
   const handleRunNativeMigration = async () => {
     setMigratingWorkspace(true);
@@ -278,7 +371,7 @@ export default function App() {
 
   const handleSendFileToAgent = (path: string) => {
     setDraftInjection(path);
-    setActiveTab('agent');
+    selectTab('agent');
   };
 
   const navItems: Array<{ id: AppTab; label: string; icon: typeof Terminal }> = [
@@ -363,11 +456,12 @@ export default function App() {
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
+              const showRunningDot = item.id === 'agent' && agentRunning;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => selectTab(item.id)}
                   className={`w-full min-h-[46px] px-3.5 rounded-2xl flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
@@ -376,6 +470,16 @@ export default function App() {
                 >
                   <Icon className="w-5 h-5 shrink-0" />
                   <span>{item.label}</span>
+                  {showRunningDot && (
+                    <span
+                      title={t.agent.runningInBackground}
+                      aria-label={t.agent.runningInBackground}
+                      className="ms-auto relative flex h-2.5 w-2.5 shrink-0"
+                    >
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[var(--accent)]" />
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -516,8 +620,19 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 min-h-0 min-w-0 overflow-hidden">
-          {activeTab === 'agent' && (
+        {workspaceSwitchNotice && (
+          <div className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2 shrink-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{workspaceSwitchNotice}</span>
+          </div>
+        )}
+
+        <main className="flex-1 min-h-0 min-w-0 overflow-hidden relative">
+          {/* Keep-alive tab containers: once mounted, views remain mounted and hidden via CSS */}
+          <div
+            className={activeTab === 'agent' ? 'h-full w-full' : 'hidden'}
+            aria-hidden={activeTab !== 'agent'}
+          >
             <AgentView
               language={settings.language}
               rtkCompression={settings.rtkCompression}
@@ -538,72 +653,96 @@ export default function App() {
               onUpdateProviders={handleUpdateProviders}
               onLogUsage={handleLogUsage}
               onRefreshWorkspace={refreshWorkspace}
-              onNavigateFiles={() => setActiveTab('files')}
+              onNavigateFiles={() => selectTab('files')}
+              onBusyChange={setAgentRunning}
             />
+          </div>
+
+          {visitedTabs.has('files') && (
+            <div
+              className={activeTab === 'files' ? 'h-full w-full' : 'hidden'}
+              aria-hidden={activeTab !== 'files'}
+            >
+              <Suspense
+                fallback={
+                  <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  </div>
+                }
+              >
+                <FilesView
+                  language={settings.language}
+                  nodes={workspaceNodes}
+                  checkpoints={checkpoints}
+                  workspaceRootInfo={workspaceRootInfo}
+                  switchingWorkspaceRoot={switchingWorkspaceRoot}
+                  onChooseWorkspaceFolder={handleChooseWorkspaceFolder}
+                  onResetWorkspaceFolder={handleResetWorkspaceFolder}
+                  onRefreshWorkspace={refreshWorkspace}
+                  onSendFileToAgent={handleSendFileToAgent}
+                  pendingMigration={pendingMigration}
+                  migratingWorkspace={migratingWorkspace}
+                  onRunMigration={handleRunNativeMigration}
+                  onDismissMigration={handleDismissNativeMigration}
+                />
+              </Suspense>
+            </div>
           )}
 
-          {activeTab === 'files' && (
-            <Suspense
-              fallback={
-                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                </div>
-              }
+          {visitedTabs.has('router') && (
+            <div
+              className={activeTab === 'router' ? 'h-full w-full' : 'hidden'}
+              aria-hidden={activeTab !== 'router'}
             >
-              <FilesView
-                language={settings.language}
-                nodes={workspaceNodes}
-                checkpoints={checkpoints}
-                onRefreshWorkspace={refreshWorkspace}
-                onSendFileToAgent={handleSendFileToAgent}
-                pendingMigration={pendingMigration}
-                migratingWorkspace={migratingWorkspace}
-                onRunMigration={handleRunNativeMigration}
-                onDismissMigration={handleDismissNativeMigration}
-              />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  </div>
+                }
+              >
+                <RouterView
+                  language={settings.language}
+                  providers={providers}
+                  combos={combos}
+                  activeRoute={activeRoute}
+                  onUpdateProviders={handleUpdateProviders}
+                  onUpdateCombos={handleUpdateCombos}
+                  onSelectActiveRoute={handleSelectActiveRoute}
+                />
+              </Suspense>
+            </div>
           )}
 
-          {activeTab === 'router' && (
-            <Suspense
-              fallback={
-                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                </div>
-              }
+          {visitedTabs.has('stats') && (
+            <div
+              className={activeTab === 'stats' ? 'h-full w-full' : 'hidden'}
+              aria-hidden={activeTab !== 'stats'}
             >
-              <RouterView
-                language={settings.language}
-                providers={providers}
-                combos={combos}
-                activeRoute={activeRoute}
-                onUpdateProviders={handleUpdateProviders}
-                onUpdateCombos={handleUpdateCombos}
-                onSelectActiveRoute={handleSelectActiveRoute}
-              />
-            </Suspense>
-          )}
-
-          {activeTab === 'stats' && (
-            <Suspense
-              fallback={
-                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
-                  <Loader2 className="w-5 h-5 animate-spin" />
-                </div>
-              }
-            >
-              <StatsMoreView
-                settings={settings}
-                usageLogs={usageLogs}
-                providers={providers}
-                vaultWarnings={vaultWarnings}
-                onUpdateSettings={setSettings}
-                onUpdateProviders={handleUpdateProviders}
-                onClearLogs={handleClearLogs}
-                onVaultWarningsChange={setVaultWarnings}
-                onLockVault={handleLockVault}
-              />
-            </Suspense>
+              <Suspense
+                fallback={
+                  <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                    <Loader2 className="w-5 h-5 animate-spin" />
+                  </div>
+                }
+              >
+                <StatsMoreView
+                  settings={settings}
+                  usageLogs={usageLogs}
+                  providers={providers}
+                  vaultWarnings={vaultWarnings}
+                  workspaceRootInfo={workspaceRootInfo}
+                  switchingWorkspaceRoot={switchingWorkspaceRoot}
+                  onChooseWorkspaceFolder={handleChooseWorkspaceFolder}
+                  onResetWorkspaceFolder={handleResetWorkspaceFolder}
+                  onUpdateSettings={setSettings}
+                  onUpdateProviders={handleUpdateProviders}
+                  onClearLogs={handleClearLogs}
+                  onVaultWarningsChange={setVaultWarnings}
+                  onLockVault={handleLockVault}
+                />
+              </Suspense>
+            </div>
           )}
         </main>
       </div>
@@ -613,21 +752,32 @@ export default function App() {
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
+          const showRunningDot = item.id === 'agent' && agentRunning;
           return (
             <button
               key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => selectTab(item.id)}
               className={`min-h-[58px] flex flex-col items-center justify-center gap-1 transition-colors ${
                 active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
               }`}
             >
               <span
-                className={`px-4 py-1 rounded-full transition-colors ${
+                className={`relative px-4 py-1 rounded-full transition-colors ${
                   active ? 'bg-[var(--accent-soft)]' : ''
                 }`}
               >
                 <Icon className="w-5 h-5" />
+                {showRunningDot && (
+                  <span
+                    title={t.agent.runningInBackground}
+                    aria-label={t.agent.runningInBackground}
+                    className="absolute top-0.5 end-2 flex h-2 w-2"
+                  >
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--accent)] opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--accent)]" />
+                  </span>
+                )}
               </span>
               <span className="text-[11px] font-medium leading-none whitespace-nowrap">
                 {item.label}
@@ -638,6 +788,69 @@ export default function App() {
       </nav>
 
       <OfflineIndicator language={settings.language} />
+
+      {/* Non-Destructive Workspace Root Switch Confirmation Dialog */}
+      {pendingRootSwitch && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.files.safSwitchTitle}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                <FolderOpen className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  {t.files.safSwitchTitle}
+                </h3>
+                <div className="text-xs font-mono text-[var(--accent)] truncate" dir="ltr">
+                  {pendingRootSwitch.kind === 'saf'
+                    ? `SAF · ${pendingRootSwitch.folder.name}`
+                    : 'Documents/9Router'}
+                </div>
+              </div>
+            </div>
+
+            <p className="text-xs leading-5 text-[var(--text-secondary)]">
+              {t.files.safSwitchDesc}
+            </p>
+            <p className="text-[11px] leading-4 text-[var(--text-muted)]">
+              {t.files.workspaceScopeNote}
+            </p>
+
+            <div className="flex flex-col sm:flex-row sm:justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={switchingWorkspaceRoot}
+                onClick={() => setPendingRootSwitch(null)}
+                className="min-h-[42px] px-4 rounded-xl text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-tonal)]"
+              >
+                {t.files.cancel}
+              </button>
+              <button
+                type="button"
+                disabled={switchingWorkspaceRoot}
+                onClick={() => handleConfirmRootSwitch(false)}
+                className="min-h-[42px] px-4 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] disabled:opacity-50"
+              >
+                {t.files.safSwitchOnly}
+              </button>
+              <button
+                type="button"
+                disabled={switchingWorkspaceRoot}
+                onClick={() => handleConfirmRootSwitch(true)}
+                className="min-h-[42px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {switchingWorkspaceRoot && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{t.files.safSwitchAndCopy}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showAboutModal && (
         <Suspense fallback={null}>

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef } from 'react';
 
 export type HighlightLanguage =
   | 'typescript'
@@ -106,7 +106,7 @@ const SQL_KEYWORDS = new Set([
 
 const BOOLEANS = new Set(['true', 'false', 'null', 'undefined', 'True', 'False', 'None']);
 
-function tokenizeCodeLine(line: string, lang: HighlightLanguage): SyntaxToken[] {
+export function tokenizeCodeLine(line: string, lang: HighlightLanguage): SyntaxToken[] {
   if (!line) return [{ type: 'plain', value: '' }];
 
   if (lang === 'markdown') {
@@ -289,7 +289,7 @@ function tokenizeCodeLine(line: string, lang: HighlightLanguage): SyntaxToken[] 
   return tokens;
 }
 
-const TOKEN_CLASSES: Record<TokenType, string> = {
+export const TOKEN_CLASSES: Record<TokenType, string> = {
   plain: 'text-[var(--text-primary)]',
   comment: 'text-[var(--text-muted)] italic',
   string: 'text-emerald-700 dark:text-emerald-300',
@@ -359,3 +359,123 @@ export const CodeSyntaxHighlighter: React.FC<CodeSyntaxHighlighterProps> = ({
     </div>
   );
 };
+
+interface HighlightedCodeEditorProps {
+  value: string;
+  filename: string;
+  onChange: (nextValue: string) => void;
+  ariaLabel?: string;
+}
+
+/**
+ * Editable monospace code editor with line numbers and live syntax highlighting.
+ * Directly reuses `detectCodeLanguage`, `tokenizeCodeLine`, and `TOKEN_CLASSES`
+ * from `CodeSyntaxHighlighter` with zero duplicated highlighter code.
+ */
+export const HighlightedCodeEditor: React.FC<HighlightedCodeEditorProps> = ({
+  value,
+  filename,
+  onChange,
+  ariaLabel,
+}) => {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const preRef = useRef<HTMLPreElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+
+  const { langInfo, tokenizedLines } = useMemo(() => {
+    const info = detectCodeLanguage(filename);
+    const lines = value.split('\n');
+    return {
+      langInfo: info,
+      tokenizedLines: lines.map((line) => tokenizeCodeLine(line, info.id)),
+    };
+  }, [value, filename]);
+
+  const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
+    const { scrollTop, scrollLeft } = e.currentTarget;
+    if (preRef.current) {
+      preRef.current.scrollTop = scrollTop;
+      preRef.current.scrollLeft = scrollLeft;
+    }
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = scrollTop;
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const target = e.currentTarget;
+      const start = target.selectionStart;
+      const end = target.selectionEnd;
+      const next = `${value.slice(0, start)}  ${value.slice(end)}`;
+      onChange(next);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.selectionStart = start + 2;
+          textareaRef.current.selectionEnd = start + 2;
+        }
+      });
+    }
+  };
+
+  return (
+    <div
+      dir="ltr"
+      data-language={langInfo.id}
+      className="flex-1 min-h-0 flex bg-[var(--bg-canvas)] overflow-hidden font-mono text-[13px] leading-6"
+    >
+      {/* Synchronized Line Numbers Gutter */}
+      <div
+        ref={gutterRef}
+        aria-hidden="true"
+        className="w-12 shrink-0 py-4 pe-2.5 ps-2 text-end select-none overflow-hidden border-e border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[11.5px] leading-6 text-[var(--text-muted)] tabular-nums"
+      >
+        {tokenizedLines.map((_, idx) => (
+          <div key={idx} className="h-6">
+            {idx + 1}
+          </div>
+        ))}
+      </div>
+
+      {/* Syntax-Highlighted Underlay + Native Editable Textarea Overlay */}
+      <div className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
+        <pre
+          ref={preRef}
+          aria-hidden="true"
+          className="absolute inset-0 m-0 p-4 overflow-hidden pointer-events-none font-mono text-[13px] leading-6 whitespace-pre break-normal"
+        >
+          {tokenizedLines.map((tokens, lineIdx) => (
+            <div key={lineIdx} className="min-h-6">
+              {tokens.length === 1 && tokens[0].value === '' ? (
+                '\u00A0'
+              ) : (
+                tokens.map((tok, tokIdx) => (
+                  <span key={tokIdx} className={TOKEN_CLASSES[tok.type]}>
+                    {tok.value}
+                  </span>
+                ))
+              )}
+            </div>
+          ))}
+        </pre>
+
+        <textarea
+          ref={textareaRef}
+          dir="ltr"
+          aria-label={ariaLabel || filename}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onScroll={handleScroll}
+          onKeyDown={handleKeyDown}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          wrap="off"
+          className="relative z-10 w-full h-full m-0 p-4 bg-transparent text-transparent caret-[var(--text-primary)] selection:bg-[var(--accent)]/25 font-mono text-[13px] leading-6 whitespace-pre overflow-auto resize-none focus:outline-none"
+        />
+      </div>
+    </div>
+  );
+};
+

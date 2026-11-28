@@ -19,6 +19,7 @@
     "@capacitor/filesystem": "^7",
     "@capacitor/share": "^7",
     "@capawesome/capacitor-file-picker": "^7",
+    "@daniele-rolli/capacitor-scoped-storage": "^0.1.0",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

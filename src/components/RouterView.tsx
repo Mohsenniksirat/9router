@@ -23,6 +23,7 @@ import type {
   ProviderConfig,
   ProviderKeyEntry,
 } from '../types';
+import { SearchableModelPickerButton } from './SearchableModelPicker';
 
 interface RouterViewProps {
   language: AppLanguage;
@@ -543,10 +544,12 @@ export const RouterView: React.FC<RouterViewProps> = ({
                       </div>
 
                       <div className="flex items-center gap-2 flex-wrap">
-                        <select
+                        <SearchableModelPickerButton
+                          language={language}
+                          provider={provider}
                           value={provider.defaultModel}
-                          onChange={(e) => {
-                            const nextModel = e.target.value;
+                          className="max-w-[220px]"
+                          onChange={(nextModel) => {
                             onUpdateProviders(
                               providers.map((p) =>
                                 p.id === provider.id ? { ...p, defaultModel: nextModel } : p
@@ -560,15 +563,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
                               });
                             }
                           }}
-                          dir="ltr"
-                          className="min-h-[40px] max-w-[210px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
-                        >
-                          {provider.models.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
+                        />
 
                         <button
                           type="button"
@@ -1180,24 +1175,21 @@ export const RouterView: React.FC<RouterViewProps> = ({
                         ))}
                       </select>
 
-                      <select
-                        value={tier.model}
-                        dir="ltr"
-                        onChange={(e) =>
-                          setComboTiers((prev) =>
-                            prev.map((item, i) =>
-                              i === idx ? { ...item, model: e.target.value } : item
+                      {selectedProv && (
+                        <SearchableModelPickerButton
+                          language={language}
+                          provider={selectedProv}
+                          value={tier.model}
+                          className="sm:col-span-6 w-full bg-[var(--bg-surface)]"
+                          onChange={(nextModel) =>
+                            setComboTiers((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, model: nextModel } : item
+                              )
                             )
-                          )
-                        }
-                        className="sm:col-span-6 min-h-[40px] px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
-                      >
-                        {(selectedProv?.models ?? ['auto']).map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                          </option>
-                        ))}
-                      </select>
+                          }
+                        />
+                      )}
 
                       <button
                         type="button"

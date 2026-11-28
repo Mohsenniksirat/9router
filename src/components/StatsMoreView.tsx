@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  FolderOpen,
   Globe,
   KeyRound,
   Lock,
   Moon,
+  RotateCcw,
   ShieldCheck,
   Sun,
   Trash2,
@@ -18,6 +20,7 @@ import {
   getVaultMode,
   getVaultStorageBackendLabel,
 } from '../lib/cryptoVault';
+import { isNativeWorkspace, type WorkspaceRootInfo } from '../lib/workspaceDb';
 import type { AccentSeed, AppSettings, ProviderConfig, UsageRecord } from '../types';
 import { About } from './About';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -27,6 +30,10 @@ interface StatsMoreViewProps {
   usageLogs: UsageRecord[];
   providers: ProviderConfig[];
   vaultWarnings: string[];
+  workspaceRootInfo: WorkspaceRootInfo;
+  switchingWorkspaceRoot?: boolean;
+  onChooseWorkspaceFolder: () => Promise<void>;
+  onResetWorkspaceFolder: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onUpdateProviders: (next: ProviderConfig[]) => void;
   onClearLogs: () => void;
@@ -46,6 +53,10 @@ export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
   usageLogs,
   providers,
   vaultWarnings,
+  workspaceRootInfo,
+  switchingWorkspaceRoot = false,
+  onChooseWorkspaceFolder,
+  onResetWorkspaceFolder,
   onUpdateSettings,
   onUpdateProviders,
   onClearLogs,
@@ -53,6 +64,7 @@ export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
   onLockVault,
 }) => {
   const t = getCopy(settings.language);
+  const nativeMode = isNativeWorkspace();
   const [vaultFormMode, setVaultFormMode] = useState<'none' | 'enable' | 'change' | 'disable'>('none');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -481,6 +493,69 @@ export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
                     </button>
                   </div>
                 </form>
+              )}
+            </div>
+
+            {/* Workspace Folder Root (Android SAF + Documents/9Router default) */}
+            <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <FolderOpen className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span>{t.stats.workspaceFolderTitle}</span>
+                </div>
+                <span
+                  className="text-[11px] font-mono text-[var(--accent)] truncate max-w-[180px]"
+                  dir="ltr"
+                  title={workspaceRootInfo.label}
+                >
+                  {workspaceRootInfo.label}
+                </span>
+              </div>
+
+              <p className="text-xs leading-5 text-[var(--text-secondary)]">
+                {nativeMode ? t.files.workspaceScopeNote : t.files.safWebHint}
+              </p>
+
+              {workspaceRootInfo.grantStatus === 'needs-repick' && (
+                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-600 dark:text-amber-400">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{t.files.safRepickTitle}</span>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {t.files.safRepickDesc}
+                  </p>
+                </div>
+              )}
+
+              {nativeMode && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={switchingWorkspaceRoot}
+                    onClick={onChooseWorkspaceFolder}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-medium disabled:opacity-60"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>
+                      {workspaceRootInfo.grantStatus === 'needs-repick'
+                        ? t.files.safRepickBtn
+                        : t.files.chooseFolder}
+                    </span>
+                  </button>
+                  {(workspaceRootInfo.kind === 'saf' ||
+                    workspaceRootInfo.grantStatus === 'needs-repick') && (
+                    <button
+                      type="button"
+                      disabled={switchingWorkspaceRoot}
+                      onClick={onResetWorkspaceFolder}
+                      className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)] disabled:opacity-60"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{t.files.resetDefaultFolder}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 

@@ -64,8 +64,10 @@ import type {
   UsageRecord,
   WorkspaceNode,
 } from '../types';
+import { addRecentModelUsage } from '../lib/modelPickerState';
 import { DiffViewer } from './DiffViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { SearchableModelPickerList } from './SearchableModelPicker';
 
 interface AgentViewProps {
   language: AppLanguage;
@@ -88,6 +90,7 @@ interface AgentViewProps {
   onLogUsage: (record: UsageRecord) => void;
   onRefreshWorkspace: () => Promise<void>;
   onNavigateFiles: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 interface ServerToolCall {
@@ -163,6 +166,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
   onLogUsage,
   onRefreshWorkspace,
   onNavigateFiles,
+  onBusyChange,
 }) => {
   const t = getCopy(language);
   const activeSession =
@@ -171,6 +175,10 @@ export const AgentView: React.FC<AgentViewProps> = ({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isBusy, setIsBusy] = useState(false);
+
+  useEffect(() => {
+    onBusyChange?.(isBusy);
+  }, [isBusy, onBusyChange]);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [showRouteSheet, setShowRouteSheet] = useState(false);
@@ -741,6 +749,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         const fallbackUsed = attempts.length > 1;
         const usage = data.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
+        addRecentModelUsage(data.providerId, data.model);
         onLogUsage({
           id: `log_${Date.now()}_${stepIdx}`,
           timestamp: Date.now(),
@@ -1747,46 +1756,25 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               <div className="text-xs font-semibold text-[var(--text-muted)]">
                 {t.router.tabProviders}
               </div>
-              {providers.map((prov) => (
-                <div
-                  key={prov.id}
-                  className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-2"
-                >
-                  <div className="text-xs font-semibold text-[var(--text-primary)]">
-                    {prov.name}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {prov.models.slice(0, 8).map((m) => {
-                      const selected =
-                        activeRoute.type === 'provider' &&
-                        activeRoute.providerId === prov.id &&
-                        activeRoute.model === m;
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          dir="ltr"
-                          onClick={() => {
-                            onSelectActiveRoute({
-                              type: 'provider',
-                              providerId: prov.id,
-                              model: m,
-                            });
-                            setShowRouteSheet(false);
-                          }}
-                          className={`min-h-[34px] px-2.5 rounded-xl font-mono text-[11px] transition-colors ${
-                            selected
-                              ? 'bg-[var(--accent)] text-[var(--accent-on)] font-semibold'
-                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                          }`}
-                        >
-                          {m}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
+              <SearchableModelPickerList
+                language={language}
+                providers={providers}
+                selectedProviderId={
+                  activeRoute.type === 'provider' ? activeRoute.providerId : undefined
+                }
+                selectedModelId={
+                  activeRoute.type === 'provider' ? activeRoute.model : undefined
+                }
+                maxHeightClass="max-h-[42vh]"
+                onSelect={(providerId, model) => {
+                  onSelectActiveRoute({
+                    type: 'provider',
+                    providerId,
+                    model,
+                  });
+                  setShowRouteSheet(false);
+                }}
+              />
             </div>
           </div>
         </div>

@@ -115,3 +115,85 @@ export async function shareWorkspaceFile(
   triggerBrowserDownload(safeName, params.content, params.mimeType);
   return 'download';
 }
+
+/**
+ * Shares multiple selected workspace files at once via Android's native share
+ * intent (multiple file:// cache URIs) or Web Share API / sequential downloads.
+ */
+export async function shareMultipleWorkspaceFiles(
+  items: Array<{ name: string; content: string; mimeType?: string }>,
+  dialogTitle = 'Share files'
+): Promise<ShareOutcome> {
+  if (items.length === 0) return 'cancelled';
+  if (items.length === 1) {
+    return shareWorkspaceFile({ ...items[0], dialogTitle });
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    const uris: string[] = [];
+    const batchDir = `share-export/batch_${Date.now()}`;
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const safeName = sanitizeShareFilename(items[i].name);
+        const cachePath = `${batchDir}/${i + 1}_${safeName}`;
+        await Filesystem.writeFile({
+          path: cachePath,
+          directory: Directory.Cache,
+          data: items[i].content,
+          encoding: Encoding.UTF8,
+          recursive: true,
+        });
+        const { uri } = await Filesystem.getUri({
+          path: cachePath,
+          directory: Directory.Cache,
+        });
+        uris.push(uri);
+      }
+      await Share.share({
+        title: `${items.length} files`,
+        files: uris,
+        dialogTitle,
+      });
+      return 'native-file';
+    } catch (err) {
+      if (isCancelError(err)) return 'cancelled';
+      const combinedText = items
+        .map((f) => `--- ${f.name} ---\n${f.content}`)
+        .join('\n\n');
+      try {
+        await Share.share({
+          title: `${items.length} files`,
+          text: combinedText,
+          dialogTitle,
+        });
+        return 'native-text';
+      } catch (textErr) {
+        if (isCancelError(textErr)) return 'cancelled';
+        throw textErr;
+      }
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      const files = items.map(
+        (item) =>
+          new File([item.content], sanitizeShareFilename(item.name), {
+            type: item.mimeType || 'text/plain',
+          })
+      );
+      if (typeof navigator.canShare === 'function' && navigator.canShare({ files })) {
+        await navigator.share({ title: dialogTitle, files });
+        return 'web-share';
+      }
+    } catch (err) {
+      if (isCancelError(err)) return 'cancelled';
+    }
+  }
+
+  for (const item of items) {
+    triggerBrowserDownload(sanitizeShareFilename(item.name), item.content, item.mimeType);
+  }
+  return 'download';
+}
+

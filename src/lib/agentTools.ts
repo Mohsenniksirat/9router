@@ -2,6 +2,7 @@ import type { DiffPreviewData, FileCheckpoint } from '../types';
 import { compressToolOutput, computeLineDiff } from './diffUtils';
 import {
   deleteWorkspaceNode,
+  getWorkspaceBackend,
   getWorkspaceNode,
   inferMimeType,
   isNativeWorkspace,
@@ -216,8 +217,9 @@ export async function commitPreparedMutation(
   });
 
   if (isNativeWorkspace()) {
+    const rootLabel = getWorkspaceBackend().rootLabel;
     return {
-      output: `Successfully wrote ${prep.path} to Documents/9Router (${nextText.length} chars).`,
+      output: `Successfully wrote ${prep.path} to ${rootLabel} (${nextText.length} chars).`,
       checkpointId,
     };
   }

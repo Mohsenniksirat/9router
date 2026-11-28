@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeWorkspacePathStrict,
+  resolveSafRelativePath,
   WorkspacePathError,
 } from '../src/lib/workspaceStorage';
 
@@ -48,4 +49,18 @@ test('normalizeWorkspacePathStrict: rejects Windows drive prefixes with Workspac
       `Expected WorkspacePathError for drive prefix: ${bad}`
     );
   }
+});
+
+test('resolveSafRelativePath: strips leading slashes for SAF tree API and rejects escapes', () => {
+  assert.equal(resolveSafRelativePath('/'), '');
+  assert.equal(resolveSafRelativePath('/notes/todo.md'), 'notes/todo.md');
+  assert.equal(resolveSafRelativePath('scripts/./demo.py'), 'scripts/demo.py');
+  assert.throws(
+    () => resolveSafRelativePath('../escape.txt'),
+    (err: unknown) => err instanceof WorkspacePathError
+  );
+  assert.throws(
+    () => resolveSafRelativePath('content://com.android.externalstorage/tree'),
+    (err: unknown) => err instanceof WorkspacePathError
+  );
 });
