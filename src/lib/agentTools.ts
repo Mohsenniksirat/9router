@@ -4,6 +4,7 @@ import {
   deleteWorkspaceNode,
   getWorkspaceNode,
   inferMimeType,
+  isNativeWorkspace,
   listAllWorkspaceNodes,
   mirrorWriteToConnectedDirectory,
   normalizeWorkspacePath,
@@ -34,7 +35,20 @@ export async function prepareMutatingTool(
   args: Record<string, unknown>
 ): Promise<PreparedMutation> {
   const rawPath = typeof args.path === 'string' ? args.path : '';
-  const path = normalizeWorkspacePath(rawPath);
+  let path: string;
+  try {
+    path = normalizeWorkspacePath(rawPath);
+  } catch (err) {
+    return {
+      path: rawPath || '/',
+      action: 'update',
+      previousContent: null,
+      newContent: null,
+      summary: 'Invalid path',
+      error: err instanceof Error ? err.message : 'Path escapes workspace root.',
+    };
+  }
+
   if (!rawPath || path === '/') {
     return {
       path: '/',
@@ -201,6 +215,13 @@ export async function commitPreparedMutation(
     modifiedByAgent: true,
   });
 
+  if (isNativeWorkspace()) {
+    return {
+      output: `Successfully wrote ${prep.path} to Documents/9Router (${nextText.length} chars).`,
+      checkpointId,
+    };
+  }
+
   const mirrored = await mirrorWriteToConnectedDirectory(prep.path, nextText);
   return {
     output: `Successfully wrote ${prep.path} (${nextText.length} chars${
@@ -216,7 +237,15 @@ export async function executeReadOnlyTool(
   rtkCompression: boolean
 ): Promise<{ output: string; savedTokens: number }> {
   if (name === 'list_files') {
-    const base = normalizeWorkspacePath(typeof args.path === 'string' ? args.path : '/');
+    let base: string;
+    try {
+      base = normalizeWorkspacePath(typeof args.path === 'string' ? args.path : '/');
+    } catch (err) {
+      return {
+        output: `ERROR: ${err instanceof Error ? err.message : 'Invalid path'}`,
+        savedTokens: 0,
+      };
+    }
     const all = await listAllWorkspaceNodes();
     const filtered =
       base === '/'
@@ -236,7 +265,15 @@ export async function executeReadOnlyTool(
 
   if (name === 'read_file') {
     const rawPath = typeof args.path === 'string' ? args.path : '';
-    const path = normalizeWorkspacePath(rawPath);
+    let path: string;
+    try {
+      path = normalizeWorkspacePath(rawPath);
+    } catch (err) {
+      return {
+        output: `ERROR: ${err instanceof Error ? err.message : 'Invalid path'}`,
+        savedTokens: 0,
+      };
+    }
     const node = await getWorkspaceNode(path);
     if (!node || node.kind !== 'file') {
       return { output: `ERROR: File not found at ${path}`, savedTokens: 0 };

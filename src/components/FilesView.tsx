@@ -27,12 +27,15 @@ import {
   exportWorkspaceAsZip,
   getConnectedDirectoryName,
   importBrowserFiles,
+  importNativePickedFiles,
   inferMimeType,
   isDirectoryPickerSupported,
+  isNativeWorkspace,
   mirrorWriteToConnectedDirectory,
   normalizeWorkspacePath,
   putWorkspaceNode,
   restoreCheckpoint,
+  type NativeMigrationStatus,
 } from '../lib/workspaceDb';
 import type { AppLanguage, FileCheckpoint, WorkspaceNode } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -43,6 +46,10 @@ interface FilesViewProps {
   checkpoints: FileCheckpoint[];
   onRefreshWorkspace: () => Promise<void>;
   onSendFileToAgent: (path: string) => void;
+  pendingMigration?: NativeMigrationStatus | null;
+  migratingWorkspace?: boolean;
+  onRunMigration?: () => Promise<void>;
+  onDismissMigration?: () => void;
 }
 
 type FileTypeFilter = 'all' | 'markdown' | 'code' | 'json' | 'text' | 'folders';
@@ -118,8 +125,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
   checkpoints,
   onRefreshWorkspace,
   onSendFileToAgent,
+  pendingMigration,
+  migratingWorkspace = false,
+  onRunMigration,
+  onDismissMigration,
 }) => {
   const t = getCopy(language);
+  const nativeMode = isNativeWorkspace();
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<FileTypeFilter>('all');
   const [selectedPath, setSelectedPath] = useState<string | null>(
@@ -132,7 +144,9 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const [isDirty, setIsDirty] = useState(false);
   const [viewMode, setViewMode] = useState<'edit' | 'preview'>('edit');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [connectedDir, setConnectedDir] = useState<string | null>(getConnectedDirectoryName());
+  const [connectedDir, setConnectedDir] = useState<string | null>(() =>
+    nativeMode ? null : getConnectedDirectoryName()
+  );
   const [createDialog, setCreateDialog] = useState<'file' | 'folder' | null>(null);
   const [createPathInput, setCreatePathInput] = useState('');
   const [showCheckpoints, setShowCheckpoints] = useState(false);
@@ -143,7 +157,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   const flashStatus = (msg: string) => {
     setStatusMessage(msg);
-    setTimeout(() => setStatusMessage(null), 2600);
+    setTimeout(() => setStatusMessage(null), 3200);
   };
 
   const selectedNode = useMemo(
@@ -193,7 +207,9 @@ export const FilesView: React.FC<FilesViewProps> = ({
       content: editorText,
       modifiedByAgent: false,
     });
-    await mirrorWriteToConnectedDirectory(selectedNode.path, editorText);
+    if (!nativeMode) {
+      await mirrorWriteToConnectedDirectory(selectedNode.path, editorText);
+    }
     setIsDirty(false);
     await onRefreshWorkspace();
     flashStatus(t.files.saved);
@@ -212,7 +228,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!createDialog || !createPathInput.trim()) return;
-    const normalized = normalizeWorkspacePath(createPathInput);
+    let normalized: string;
+    try {
+      normalized = normalizeWorkspacePath(createPathInput);
+    } catch (err) {
+      flashStatus(err instanceof Error ? err.message : 'Invalid path');
+      return;
+    }
     if (normalized === '/') return;
     await putWorkspaceNode({
       path: normalized,
@@ -235,6 +257,29 @@ export const FilesView: React.FC<FilesViewProps> = ({
     setCreatePathInput('');
   };
 
+  const handleImportClick = async () => {
+    if (nativeMode) {
+      try {
+        const { imported } = await importNativePickedFiles();
+        if (imported > 0) {
+          await onRefreshWorkspace();
+          flashStatus(
+            language === 'fa'
+              ? `${imported} فایل به Documents/9Router وارد شد`
+              : `Imported ${imported} file(s) into Documents/9Router`
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.toLowerCase().includes('cancel')) {
+          flashStatus(msg);
+        }
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
   const handleImportChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const count = await importBrowserFiles(e.target.files);
@@ -248,7 +293,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   };
 
   const handleConnectFolder = async () => {
-    if (!isDirectoryPickerSupported()) {
+    if (nativeMode || !isDirectoryPickerSupported()) {
       flashStatus(t.files.syncUnsupported);
       return;
     }
@@ -317,22 +362,26 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* Hidden native inputs for fast Android/Desktop import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        onChange={handleImportChange}
-        className="hidden"
-      />
-      <input
-        ref={folderInputRef}
-        type="file"
-        multiple
-        webkitdirectory="true"
-        onChange={handleImportChange}
-        className="hidden"
-      />
+      {/* Hidden browser inputs (web fallback only; native uses Capacitor FilePicker) */}
+      {!nativeMode && (
+        <>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            onChange={handleImportChange}
+            className="hidden"
+          />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            webkitdirectory="true"
+            onChange={handleImportChange}
+            className="hidden"
+          />
+        </>
+      )}
 
       {/* Top Action Bar */}
       <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2.5">
@@ -340,33 +389,41 @@ export const FilesView: React.FC<FilesViewProps> = ({
           <h2 className="text-base font-semibold text-[var(--text-primary)] truncate">
             {t.files.title}
           </h2>
-          {connectedDir && (
-            <span className="text-xs text-[var(--accent)] truncate">
-              · {t.files.folderConnected}: {connectedDir}
+          {nativeMode ? (
+            <span className="text-xs font-mono text-[var(--accent)] truncate" dir="ltr">
+              · {t.files.nativeRootBadge}
             </span>
+          ) : (
+            connectedDir && (
+              <span className="text-xs text-[var(--accent)] truncate">
+                · {t.files.folderConnected}: {connectedDir}
+              </span>
+            )
           )}
         </div>
 
         <div className="flex items-center gap-2 overflow-x-auto max-w-full">
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={handleImportClick}
             className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-medium whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>{t.files.importFiles}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => folderInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] text-xs font-medium whitespace-nowrap shrink-0 hover:bg-[var(--bg-surface-elevated)] transition-colors"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span>{t.files.importFolder}</span>
-          </button>
+          {!nativeMode && (
+            <button
+              type="button"
+              onClick={() => folderInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] text-xs font-medium whitespace-nowrap shrink-0 hover:bg-[var(--bg-surface-elevated)] transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{t.files.importFolder}</span>
+            </button>
+          )}
 
-          {isDirectoryPickerSupported() && (
+          {!nativeMode && isDirectoryPickerSupported() && (
             <button
               type="button"
               onClick={handleConnectFolder}
@@ -400,6 +457,36 @@ export const FilesView: React.FC<FilesViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* One-time non-destructive IndexedDB -> Documents/9Router migration prompt */}
+      {nativeMode && pendingMigration?.pending && onRunMigration && onDismissMigration && (
+        <div className="px-4 py-3 bg-[var(--accent-soft)] border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
+              {t.files.migrationTitle} ({pendingMigration.fileCount})
+            </div>
+            <p className="text-xs text-[var(--text-secondary)]">{t.files.migrationDesc}</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={migratingWorkspace}
+              onClick={onRunMigration}
+              className="min-h-[38px] px-3.5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-medium disabled:opacity-60"
+            >
+              {migratingWorkspace ? t.files.migrating : t.files.migrateNow}
+            </button>
+            <button
+              type="button"
+              disabled={migratingWorkspace}
+              onClick={onDismissMigration}
+              className="min-h-[38px] px-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)]"
+            >
+              {t.files.migrateLater}
+            </button>
+          </div>
+        </div>
+      )}
 
       {statusMessage && (
         <div className="px-4 py-2 bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium border-b border-[var(--border-hairline)]">

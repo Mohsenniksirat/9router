@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   FolderCode,
   Globe,
   Info,
+  Lock,
   Moon,
   Network,
   Sun,
@@ -22,6 +23,13 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { RouterView } from './components/RouterView';
 import { StatsMoreView } from './components/StatsMoreView';
 import { getCopy } from './i18n';
+import {
+  getVaultMigrationWarnings,
+  isVaultLocked,
+  lockVault,
+  migrateVaultOnStartup,
+  unlockVaultWithPassword,
+} from './lib/cryptoVault';
 import {
   createNewSession,
   loadActiveRoute,
@@ -38,9 +46,13 @@ import {
   saveUsageLogs,
 } from './lib/storage';
 import {
+  checkPendingNativeMigration,
+  dismissNativeWorkspaceMigration,
   ensureStarterWorkspace,
   listAllWorkspaceNodes,
   listCheckpoints,
+  runNativeWorkspaceMigration,
+  type NativeMigrationStatus,
 } from './lib/workspaceDb';
 import type {
   ActiveRouteSelection,
@@ -74,6 +86,19 @@ export default function App() {
   const [draftInjection, setDraftInjection] = useState<string | null>(null);
   const [showAboutModal, setShowAboutModal] = useState(false);
 
+  // Stage 2: Hardened key vault cold-start unlock & migration warning state
+  const [vaultLocked, setVaultLocked] = useState<boolean>(() => isVaultLocked());
+  const [unlockInput, setUnlockInput] = useState('');
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [vaultWarnings, setVaultWarnings] = useState<string[]>(() =>
+    getVaultMigrationWarnings()
+  );
+
+  // Stage 2: One-time non-destructive native IndexedDB -> Documents/9Router migration prompt
+  const [pendingMigration, setPendingMigration] = useState<NativeMigrationStatus | null>(null);
+  const [migratingWorkspace, setMigratingWorkspace] = useState(false);
+
   const t = getCopy(settings.language);
 
   // Sync HTML dir, lang, dark class, Material You seed, and mobile theme-color meta
@@ -94,6 +119,27 @@ export default function App() {
     saveSettings(settings);
   }, [settings]);
 
+  const handleUpdateProviders = useCallback((next: ProviderConfig[]) => {
+    setProviders(next);
+    saveProviders(next);
+  }, []);
+
+  // Run one-time vault Keystore migration on native startup (lossless; warns on error)
+  useEffect(() => {
+    if (vaultLocked) return;
+    let cancelled = false;
+    migrateVaultOnStartup(loadProviders(), handleUpdateProviders)
+      .then((res) => {
+        if (!cancelled && res.warnings.length > 0) {
+          setVaultWarnings(res.warnings);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultLocked, handleUpdateProviders]);
+
   const refreshWorkspace = useCallback(async () => {
     const [nodes, cps] = await Promise.all([
       listAllWorkspaceNodes(),
@@ -104,12 +150,67 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    ensureStarterWorkspace().then(refreshWorkspace).catch(() => {});
+    let cancelled = false;
+    (async () => {
+      try {
+        await ensureStarterWorkspace();
+        await refreshWorkspace();
+        const mig = await checkPendingNativeMigration();
+        if (!cancelled && mig.pending) {
+          setPendingMigration(mig);
+        }
+      } catch {
+        // Ignore startup filesystem probe errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [refreshWorkspace]);
 
-  const handleUpdateProviders = (next: ProviderConfig[]) => {
-    setProviders(next);
-    saveProviders(next);
+  const handleRunNativeMigration = async () => {
+    setMigratingWorkspace(true);
+    try {
+      const res = await runNativeWorkspaceMigration();
+      await refreshWorkspace();
+      if (res.failed === 0) {
+        setPendingMigration(null);
+      }
+    } finally {
+      setMigratingWorkspace(false);
+    }
+  };
+
+  const handleDismissNativeMigration = () => {
+    dismissNativeWorkspaceMigration();
+    setPendingMigration(null);
+  };
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unlockInput) return;
+    setUnlockBusy(true);
+    setUnlockError(null);
+    try {
+      const ok = await unlockVaultWithPassword(unlockInput);
+      if (ok) {
+        setUnlockInput('');
+        setVaultLocked(false);
+      } else {
+        setUnlockError(t.stats.vaultWrongPassword);
+      }
+    } catch (err) {
+      setUnlockError(err instanceof Error ? err.message : t.stats.vaultWrongPassword);
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  const handleLockVault = () => {
+    lockVault();
+    setUnlockInput('');
+    setUnlockError(null);
+    setVaultLocked(true);
   };
 
   const handleUpdateCombos = (next: ComboConfig[]) => {
@@ -176,6 +277,61 @@ export default function App() {
     { id: 'router', label: t.nav.router, icon: Network },
     { id: 'stats', label: t.nav.stats, icon: BarChart3 },
   ];
+
+  // Cold-start Master Password Unlock Gate (never crashes, never clears keys on wrong attempt)
+  if (vaultLocked) {
+    return (
+      <div className="h-dvh w-screen flex items-center justify-center p-4 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <form
+          onSubmit={handleUnlockSubmit}
+          className="w-full max-w-md rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 sm:p-7 space-y-5 shadow-xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+              <Lock className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base font-bold text-[var(--text-primary)] truncate">
+                {t.stats.vaultUnlockTitle}
+              </h1>
+              <p className="text-xs text-[var(--text-muted)]">{t.appName}</p>
+            </div>
+          </div>
+
+          <p className="text-xs leading-5 text-[var(--text-secondary)]">
+            {t.stats.vaultUnlockDesc}
+          </p>
+
+          <input
+            type="password"
+            autoFocus
+            autoComplete="current-password"
+            value={unlockInput}
+            onChange={(e) => {
+              setUnlockInput(e.target.value);
+              if (unlockError) setUnlockError(null);
+            }}
+            placeholder={t.stats.vaultCurrentPassword}
+            className="w-full min-h-[46px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-strong)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+          />
+
+          {unlockError && (
+            <div className="rounded-xl bg-red-500/10 border border-red-500/30 px-3.5 py-2.5 text-xs text-red-600 dark:text-red-400">
+              {unlockError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={unlockBusy || !unlockInput}
+            className="w-full min-h-[46px] rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-sm font-semibold disabled:opacity-60 transition-opacity"
+          >
+            {unlockBusy ? t.stats.vaultUnlocking : t.stats.vaultUnlockBtn}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="h-dvh w-screen overflow-hidden flex flex-col lg:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -319,63 +475,104 @@ export default function App() {
       </header>
 
       {/* Main Active Workspace */}
-      <main className="flex-1 min-h-0 min-w-0 overflow-hidden">
-        {activeTab === 'agent' && (
-          <AgentView
-            language={settings.language}
-            rtkCompression={settings.rtkCompression}
-            providers={providers}
-            combos={combos}
-            activeRoute={activeRoute}
-            sessions={sessions}
-            activeSessionId={activeSessionId}
-            workspaceNodes={workspaceNodes}
-            checkpoints={checkpoints}
-            draftInjection={draftInjection}
-            onConsumeDraftInjection={() => setDraftInjection(null)}
-            onSelectActiveRoute={handleSelectActiveRoute}
-            onSelectSession={setActiveSessionId}
-            onCreateSession={handleCreateSession}
-            onDeleteSession={handleDeleteSession}
-            onUpdateSession={handleUpdateSession}
-            onUpdateProviders={handleUpdateProviders}
-            onLogUsage={handleLogUsage}
-            onRefreshWorkspace={refreshWorkspace}
-            onNavigateFiles={() => setActiveTab('files')}
-          />
+      <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+        {/* First-launch native non-destructive migration prompt (visible on any tab if pending) */}
+        {pendingMigration?.pending && activeTab !== 'files' && (
+          <div className="px-4 py-2.5 bg-[var(--accent-soft)] border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+            <div className="text-xs text-[var(--text-primary)] min-w-0 flex-1">
+              <span className="font-semibold">
+                {t.files.migrationTitle} ({pendingMigration.fileCount}):{' '}
+              </span>
+              <span className="text-[var(--text-secondary)]">{t.files.migrationDesc}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={migratingWorkspace}
+                onClick={handleRunNativeMigration}
+                className="min-h-[34px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-medium disabled:opacity-60"
+              >
+                {migratingWorkspace ? t.files.migrating : t.files.migrateNow}
+              </button>
+              <button
+                type="button"
+                disabled={migratingWorkspace}
+                onClick={handleDismissNativeMigration}
+                className="min-h-[34px] px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)]"
+              >
+                {t.files.migrateLater}
+              </button>
+            </div>
+          </div>
         )}
 
-        {activeTab === 'files' && (
-          <FilesView
-            language={settings.language}
-            nodes={workspaceNodes}
-            checkpoints={checkpoints}
-            onRefreshWorkspace={refreshWorkspace}
-            onSendFileToAgent={handleSendFileToAgent}
-          />
-        )}
+        <main className="flex-1 min-h-0 min-w-0 overflow-hidden">
+          {activeTab === 'agent' && (
+            <AgentView
+              language={settings.language}
+              rtkCompression={settings.rtkCompression}
+              providers={providers}
+              combos={combos}
+              activeRoute={activeRoute}
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              workspaceNodes={workspaceNodes}
+              checkpoints={checkpoints}
+              draftInjection={draftInjection}
+              onConsumeDraftInjection={() => setDraftInjection(null)}
+              onSelectActiveRoute={handleSelectActiveRoute}
+              onSelectSession={setActiveSessionId}
+              onCreateSession={handleCreateSession}
+              onDeleteSession={handleDeleteSession}
+              onUpdateSession={handleUpdateSession}
+              onUpdateProviders={handleUpdateProviders}
+              onLogUsage={handleLogUsage}
+              onRefreshWorkspace={refreshWorkspace}
+              onNavigateFiles={() => setActiveTab('files')}
+            />
+          )}
 
-        {activeTab === 'router' && (
-          <RouterView
-            language={settings.language}
-            providers={providers}
-            combos={combos}
-            activeRoute={activeRoute}
-            onUpdateProviders={handleUpdateProviders}
-            onUpdateCombos={handleUpdateCombos}
-            onSelectActiveRoute={handleSelectActiveRoute}
-          />
-        )}
+          {activeTab === 'files' && (
+            <FilesView
+              language={settings.language}
+              nodes={workspaceNodes}
+              checkpoints={checkpoints}
+              onRefreshWorkspace={refreshWorkspace}
+              onSendFileToAgent={handleSendFileToAgent}
+              pendingMigration={pendingMigration}
+              migratingWorkspace={migratingWorkspace}
+              onRunMigration={handleRunNativeMigration}
+              onDismissMigration={handleDismissNativeMigration}
+            />
+          )}
 
-        {activeTab === 'stats' && (
-          <StatsMoreView
-            settings={settings}
-            usageLogs={usageLogs}
-            onUpdateSettings={setSettings}
-            onClearLogs={handleClearLogs}
-          />
-        )}
-      </main>
+          {activeTab === 'router' && (
+            <RouterView
+              language={settings.language}
+              providers={providers}
+              combos={combos}
+              activeRoute={activeRoute}
+              onUpdateProviders={handleUpdateProviders}
+              onUpdateCombos={handleUpdateCombos}
+              onSelectActiveRoute={handleSelectActiveRoute}
+            />
+          )}
+
+          {activeTab === 'stats' && (
+            <StatsMoreView
+              settings={settings}
+              usageLogs={usageLogs}
+              providers={providers}
+              vaultWarnings={vaultWarnings}
+              onUpdateSettings={setSettings}
+              onUpdateProviders={handleUpdateProviders}
+              onClearLogs={handleClearLogs}
+              onVaultWarningsChange={setVaultWarnings}
+              onLockVault={handleLockVault}
+            />
+          )}
+        </main>
+      </div>
 
       {/* Mobile Android Thumb-Zone Bottom Navigation Bar (Material 3 4-Tab) */}
       <nav className="lg:hidden shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-surface)]/95 backdrop-blur-md grid grid-cols-4 items-center pb-safe z-30">
