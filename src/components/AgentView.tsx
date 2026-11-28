@@ -12,6 +12,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  MessageSquarePlus,
   Mic,
   MicOff,
   Paperclip,
@@ -65,9 +66,10 @@ import type {
   WorkspaceNode,
 } from '../types';
 import { useSpeechToText } from '../hooks/useSpeechToText';
+import { useBackOverlay } from '../lib/backNavigation';
 import { addRecentModelUsage } from '../lib/modelPickerState';
+import { AssistantMessageView } from './AssistantMessageView';
 import { DiffViewer } from './DiffViewer';
-import { MarkdownRenderer } from './MarkdownRenderer';
 import { SearchableModelPickerList } from './SearchableModelPicker';
 
 interface AgentViewProps {
@@ -176,10 +178,18 @@ export const AgentView: React.FC<AgentViewProps> = ({
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [isBusy, setIsBusy] = useState(false);
+  const [runningSessionId, setRunningSessionId] = useState<string | null>(null);
 
   useEffect(() => {
     onBusyChange?.(isBusy);
   }, [isBusy, onBusyChange]);
+
+  const isCurrentSessionBusy = isBusy && runningSessionId === activeSession.id;
+  const runningSession = useMemo(
+    () => (runningSessionId ? sessions.find((s) => s.id === runningSessionId) ?? null : null),
+    [runningSessionId, sessions]
+  );
+
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [showRouteSheet, setShowRouteSheet] = useState(false);
@@ -191,6 +201,21 @@ export const AgentView: React.FC<AgentViewProps> = ({
   const [pendingApproval, setPendingApproval] = useState<PendingApprovalState | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<string | null>(null);
+
+  // Register overlays on global Android Back LIFO stack
+  useBackOverlay(showRouteSheet, () => setShowRouteSheet(false), 'agent-route-sheet');
+  useBackOverlay(showSessionsSheet, () => setShowSessionsSheet(false), 'agent-sessions-sheet');
+  useBackOverlay(
+    showCheckpointsSheet,
+    () => setShowCheckpointsSheet(false),
+    'agent-checkpoints-sheet'
+  );
+  useBackOverlay(showHistorySheet, () => setShowHistorySheet(false), 'agent-history-sheet');
+  useBackOverlay(
+    Boolean(pendingApproval),
+    () => pendingApproval?.resolve('reject'),
+    'agent-approval-dialog'
+  );
 
   const recordPromptHistory = (
     promptText: string,
@@ -265,10 +290,22 @@ export const AgentView: React.FC<AgentViewProps> = ({
     });
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const textFileInputRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+
+  // Auto-grow composer textarea up to a sane max height, then scroll internally (LTR & RTL)
+  useEffect(() => {
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const maxHeight = 168;
+    const nextHeight = Math.min(el.scrollHeight, maxHeight);
+    el.style.height = `${Math.max(40, nextHeight)}px`;
+    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
+  }, [input]);
 
   useEffect(() => {
     if (draftInjection) {
@@ -286,6 +323,17 @@ export const AgentView: React.FC<AgentViewProps> = ({
     setTimeout(() => setToast(null), 2600);
   };
 
+  const handleNewChat = () => {
+    // Reuse existing session-creation logic; any active stream/agent run keeps running in its own session
+    onCreateSession();
+    if (isBusy) {
+      showToast(t.agent.backgroundRunActive);
+    }
+    setTimeout(() => {
+      composerTextareaRef.current?.focus();
+    }, 0);
+  };
+
   // Browser Web Speech API voice-to-text for prompt entry
   const speech = useSpeechToText({
     language,
@@ -301,8 +349,9 @@ export const AgentView: React.FC<AgentViewProps> = ({
       return c ? c.name : 'Smart Auto Fallback';
     }
     const p = providers.find((x) => x.id === activeRoute.providerId);
-    return p ? `${p.name} · ${activeRoute.model}` : activeRoute.model;
-  }, [activeRoute, combos, providers]);
+    const modelLabel = activeRoute.model || p?.defaultModel || t.router.noModelsYet;
+    return p ? `${p.name} · ${modelLabel}` : modelLabel;
+  }, [activeRoute, combos, providers, t.router.noModelsYet]);
 
   // @file mention and /slash autocomplete detection
   const workspaceFiles = useMemo(
@@ -353,10 +402,24 @@ export const AgentView: React.FC<AgentViewProps> = ({
   const buildTargetsForRequest = async () => {
     const now = Date.now();
     const list = providersRef.current;
+    const skippedAttempts: RouteAttemptLog[] = [];
 
     const resolveProviderTarget = async (providerId: string, model: string) => {
       const prov = list.find((p) => p.id === providerId && p.enabled);
       if (!prov) return null;
+
+      const effectiveModel = (model || prov.defaultModel || '').trim();
+      if (!effectiveModel) {
+        skippedAttempts.push({
+          providerId: prov.id,
+          providerName: prov.name,
+          model: t.router.noModelsYet,
+          status: 'failed',
+          latencyMs: 0,
+          error: t.agent.noModelsForTarget,
+        });
+        return null;
+      }
 
       // Order keys according to provider strategy (Round-Robin vs Priority) and skip active cooldowns
       // Applies uniformly to built-in-gemini (honest BYOK) and all external/custom providers
@@ -383,7 +446,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
         providerName: prov.name,
         kind: prov.kind,
         baseUrl: prov.baseUrl,
-        model: model || prov.defaultModel,
+        model: effectiveModel,
         customHeaders: prov.customHeaders,
         keys: decryptedKeys,
       };
@@ -419,7 +482,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
       if (resolved) targets.push(resolved);
     }
 
-    return targets;
+    return { targets, skippedAttempts };
   };
 
   const applyAttemptTelemetryToProviders = (attempts: RouteAttemptSummary[]) => {
@@ -566,6 +629,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
 
     abortRef.current = false;
     setIsBusy(true);
+    setRunningSessionId(activeSession.id);
     setInput('');
 
     // Extract @file mentions and load their content into context
@@ -632,7 +696,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
 
     const updateAssistantMessage = (updater: (m: ChatMessage) => ChatMessage) => {
       currentSession = {
-        ...sessionRef.current,
+        ...currentSession,
         title: nextTitle,
         updatedAt: Date.now(),
         messages: currentSession.messages.map((m) =>
@@ -684,7 +748,32 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
       for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
         if (abortRef.current || controller.signal.aborted) break;
 
-        const targets = await buildTargetsForRequest();
+        const { targets, skippedAttempts } = await buildTargetsForRequest();
+        if (targets.length === 0) {
+          const skipReason =
+            skippedAttempts.length > 0
+              ? t.agent.noModelsForTarget
+              : 'No configured provider targets available. Add an API key in Router settings.';
+          updateAssistantMessage((m) => ({
+            ...m,
+            error: skipReason,
+            routing:
+              skippedAttempts.length > 0
+                ? {
+                    providerName: skippedAttempts[0].providerName,
+                    model: skippedAttempts[0].model,
+                    latencyMs: 0,
+                    promptTokens: 0,
+                    completionTokens: 0,
+                    totalTokens: 0,
+                    fallbackUsed: skippedAttempts.length > 1,
+                    attempts: skippedAttempts,
+                  }
+                : m.routing,
+          }));
+          break;
+        }
+
         const systemInstruction = buildSystemInstruction(currentSession.agentMode);
         const budgeted = applyHistoryTokenBudget(apiMessages, systemInstruction);
 
@@ -718,6 +807,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             typeof routeErr === 'object' && routeErr !== null && 'attempts' in routeErr
               ? ((routeErr as { attempts?: RouteAttemptLog[] }).attempts ?? [])
               : [];
+          const combinedAttempts = [...skippedAttempts, ...errAttempts];
           if (errAttempts.length > 0) {
             applyAttemptTelemetryToProviders(errAttempts);
           }
@@ -728,14 +818,43 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             routeErr instanceof StreamAbortedError ||
             (routeErr instanceof Error && routeErr.name === 'AbortError')
           ) {
+            updateAssistantMessage((m) => ({
+              ...m,
+              stopped: true,
+              routing:
+                m.routing ?? {
+                  providerName: targets[0]?.providerName ?? '',
+                  model: targets[0]?.model ?? '',
+                  latencyMs: 0,
+                  promptTokens: 0,
+                  completionTokens: 0,
+                  totalTokens: 0,
+                  fallbackUsed: combinedAttempts.length > 1,
+                  attempts: combinedAttempts,
+                },
+            }));
             break;
           }
 
           const errText =
             routeErr instanceof Error ? routeErr.message : 'Routing request failed';
+          const lastAttempt = combinedAttempts[combinedAttempts.length - 1];
           updateAssistantMessage((m) => ({
             ...m,
             error: errText,
+            routing:
+              combinedAttempts.length > 0
+                ? {
+                    providerName: lastAttempt?.providerName ?? targets[0]?.providerName ?? 'Router',
+                    model: lastAttempt?.model ?? targets[0]?.model ?? '',
+                    latencyMs: lastAttempt?.latencyMs ?? 0,
+                    promptTokens: m.routing?.promptTokens ?? 0,
+                    completionTokens: m.routing?.completionTokens ?? 0,
+                    totalTokens: m.routing?.totalTokens ?? 0,
+                    fallbackUsed: combinedAttempts.length > 1,
+                    attempts: combinedAttempts,
+                  }
+                : m.routing,
           }));
           onLogUsage({
             id: `log_${Date.now()}`,
@@ -744,7 +863,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             providerName: targets[0]?.providerName ?? 'Router',
             model: targets[0]?.model ?? 'unknown',
             success: false,
-            fallbackTriggered: errAttempts.length > 1,
+            fallbackTriggered: combinedAttempts.length > 1,
             latencyMs: 0,
             promptTokens: 0,
             completionTokens: 0,
@@ -758,7 +877,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           applyAttemptTelemetryToProviders(data.attempts);
         }
 
-        const attempts = data.attempts ?? [];
+        const attempts = [...skippedAttempts, ...(data.attempts ?? [])];
         const fallbackUsed = attempts.length > 1;
         const usage = data.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
@@ -788,6 +907,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                 ? `${m.content}\n\n${data.text}`
                 : data.text
               : m.content,
+          rawModelParts: data.rawModelParts ?? m.rawModelParts,
           routing: {
             providerName: data.providerName,
             model: data.model,
@@ -959,6 +1079,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
     } finally {
       abortControllerRef.current = null;
       setIsBusy(false);
+      setRunningSessionId(null);
       setPendingApproval(null);
     }
   };
@@ -1115,7 +1236,16 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
         {/* Compact Agent Control Bar (Model/Combo Selector + Plan/Build Mode + History + Checkpoints) */}
         <div className="px-3 sm:px-5 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <button
+              type="button"
+              onClick={handleNewChat}
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+            >
+              <MessageSquarePlus className="w-4 h-4 shrink-0" />
+              <span>{t.agent.newChat}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowSessionsSheet(true)}
@@ -1201,12 +1331,30 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           </div>
         )}
 
+        {isBusy && !isCurrentSessionBusy && runningSession && (
+          <div className="px-4 py-2 bg-[var(--accent-soft)] border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0 text-[var(--accent)] font-medium">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">
+                {t.agent.backgroundRunActive}: {runningSession.title}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectSession(runningSession.id)}
+              className="min-h-[30px] px-2.5 rounded-lg bg-[var(--accent)] text-[var(--accent-on)] text-[11px] font-semibold shrink-0"
+            >
+              {t.agent.viewRunningSession}
+            </button>
+          </div>
+        )}
+
         {/* Messages Stream */}
         <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
-          <div className="max-w-3xl mx-auto space-y-6">
+          <div className="max-w-3xl mx-auto space-y-6 min-w-0">
             {activeSession.messages.length === 0 ? (
-              <div className="py-10 sm:py-16 space-y-7">
-                <div className="space-y-2.5 max-w-xl">
+              <div className="py-8 sm:py-12 space-y-7">
+                <div className="space-y-3 max-w-xl">
                   <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
                     <Terminal className="w-6 h-6" />
                   </div>
@@ -1219,6 +1367,16 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   <p className="text-xs text-[var(--text-muted)]">
                     {activeSession.agentMode === 'plan' ? t.agent.planHint : t.agent.buildHint}
                   </p>
+                  <div className="pt-1 flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleNewChat}
+                      className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-2xl bg-[var(--accent)] text-[var(--accent-on)] text-sm font-semibold hover:opacity-90 transition-opacity"
+                    >
+                      <MessageSquarePlus className="w-4 h-4 shrink-0" />
+                      <span>{t.agent.newChat}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Starter Agent Prompts */}
@@ -1234,6 +1392,69 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                     </button>
                   ))}
                 </div>
+
+                {/* Existing Sessions List */}
+                {sessions.length > 0 && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex items-center justify-between px-1">
+                      <h2 className="text-xs font-semibold text-[var(--text-muted)]">
+                        {t.agent.recentChats} ({sessions.length})
+                      </h2>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {sessions.slice(0, 8).map((s) => {
+                        const isSelected = s.id === activeSession.id;
+                        const isSessionRunning = runningSessionId === s.id && isBusy;
+                        return (
+                          <div
+                            key={s.id}
+                            onClick={() => onSelectSession(s.id)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                onSelectSession(s.id);
+                              }
+                            }}
+                            className={`p-3.5 rounded-2xl border flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-tonal)]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {isSessionRunning && (
+                                  <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+                                )}
+                                <span className="text-sm font-medium text-[var(--text-primary)] truncate">
+                                  {s.title}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5">
+                                {s.messages.length} msg · {s.agentMode}
+                              </div>
+                            </div>
+                            {sessions.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteSession(s.id);
+                                }}
+                                aria-label={t.files.delete}
+                                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500 shrink-0"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               activeSession.messages.map((msg) => (
@@ -1416,50 +1637,15 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                         </div>
                       )}
 
-                      {/* Assistant Markdown Answer */}
-                      {msg.content && (
-                        <div className="px-1">
-                          <MarkdownRenderer content={msg.content} />
-                        </div>
-                      )}
-
-                      {/* Error Message */}
-                      {msg.error && (
-                        <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
-                          {msg.error}
-                        </div>
-                      )}
-
-                      {/* Unboxed Metadata Telemetry Line (Zero-Pill Discipline) */}
-                      {msg.routing && (
-                        <div
-                          dir="ltr"
-                          className="px-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)] font-mono tabular-nums"
-                        >
-                          <span>{msg.routing.providerName}</span>
-                          <span>·</span>
-                          <span>{msg.routing.model}</span>
-                          <span>·</span>
-                          <span>{msg.routing.latencyMs}ms</span>
-                          <span>·</span>
-                          <span>{msg.routing.totalTokens} tok</span>
-                          {msg.routing.fallbackUsed && (
-                            <>
-                              <span>·</span>
-                              <span className="text-[var(--accent)] font-sans">
-                                {t.agent.fallbackNotice}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      )}
+                      {/* Structured Assistant Output: Thinking Block + Per-Model Sections */}
+                      <AssistantMessageView message={msg} language={language} />
                     </div>
                   )}
                 </div>
               ))
             )}
 
-            {isBusy && !pendingApproval && (
+            {isCurrentSessionBusy && !pendingApproval && (
               <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] px-1">
                 <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
                 <span>{t.agent.runningTool}</span>
@@ -1589,17 +1775,13 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
 
             <div className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent)] transition-colors p-2">
               <textarea
+                ref={composerTextareaRef}
                 rows={1}
+                enterKeyHint="enter"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    handleSend();
-                  }
-                }}
                 placeholder={t.agent.placeholder}
-                className="w-full px-3 pt-2 pb-1 bg-transparent text-[15px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none max-h-36"
+                className="w-full px-3 pt-2 pb-1 bg-transparent text-[15px] leading-6 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none max-h-[168px] overflow-x-hidden break-words"
               />
 
               <div className="flex items-center justify-between gap-2 pt-1">
@@ -1662,7 +1844,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   </button>
                 </div>
 
-                {isBusy ? (
+                {isCurrentSessionBusy ? (
                   <button
                     type="button"
                     onClick={() => {
@@ -1679,7 +1861,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   <button
                     type="button"
                     onClick={() => handleSend()}
-                    disabled={!input.trim() && attachments.length === 0}
+                    disabled={isBusy || (!input.trim() && attachments.length === 0)}
                     aria-label={t.agent.send}
                     className="min-h-[42px] min-w-[42px] px-3.5 rounded-2xl bg-[var(--accent)] text-[var(--accent-on)] disabled:opacity-35 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-opacity"
                   >
@@ -1850,7 +2032,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               <button
                 type="button"
                 onClick={() => {
-                  onCreateSession();
+                  handleNewChat();
                   setShowSessionsSheet(false);
                 }}
                 className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold"
@@ -1875,8 +2057,11 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-[var(--text-primary)] truncate">
-                      {s.title}
+                    <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)] truncate">
+                      {runningSessionId === s.id && isBusy && (
+                        <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+                      )}
+                      <span className="truncate">{s.title}</span>
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
                       {s.messages.length} msg · {s.agentMode}

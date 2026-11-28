@@ -55,6 +55,7 @@ import {
   type WorkspaceRootInfo,
 } from '../lib/workspaceDb';
 import { shareMultipleWorkspaceFiles, shareWorkspaceFile } from '../lib/nativeShare';
+import { registerFilesStepUpHandler, useBackOverlay } from '../lib/backNavigation';
 import type { AppLanguage, FileCheckpoint, WorkspaceNode } from '../types';
 import {
   CodeSyntaxHighlighter,
@@ -283,6 +284,33 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const currentDirRef = useRef(currentDir);
+  currentDirRef.current = currentDir;
+
+  // Register overlays on global Android Back LIFO stack
+  useBackOverlay(mobileEditorOpen, () => setMobileEditorOpen(false), 'files-mobile-editor');
+  useBackOverlay(Boolean(previewModalNode), () => setPreviewModalNode(null), 'files-preview');
+  useBackOverlay(consoleOpen, () => setConsoleOpen(false), 'files-console');
+  useBackOverlay(Boolean(propertiesNode), () => setPropertiesNode(null), 'files-properties');
+  useBackOverlay(Boolean(actionSheetNode), () => setActionSheetNode(null), 'files-action-sheet');
+  useBackOverlay(Boolean(createDialog), () => setCreateDialog(null), 'files-create-dialog');
+  useBackOverlay(Boolean(renameNode), () => setRenameNode(null), 'files-rename-dialog');
+  useBackOverlay(showCheckpoints, () => setShowCheckpoints(false), 'files-checkpoints');
+  useBackOverlay(
+    confirmBatchDeleteOpen,
+    () => setConfirmBatchDeleteOpen(false),
+    'files-batch-delete'
+  );
+
+  // Register folder step-up handler for Android Back priority #2
+  useEffect(() => {
+    return registerFilesStepUpHandler(() => {
+      const dir = currentDirRef.current;
+      if (!dir || dir === '/') return false;
+      setCurrentDir(getParentDirectory(dir));
+      return true;
+    });
+  }, []);
 
   const flashStatus = (msg: string) => {
     setStatusMessage(msg);

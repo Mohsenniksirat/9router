@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Download, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { getCopy } from '../i18n';
+import { useBackOverlay } from '../lib/backNavigation';
 import type { AppLanguage } from '../types';
 
 interface PWAInstallButtonProps {
@@ -16,6 +17,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const t = getCopy(language);
+
+  useBackOverlay(showIOSGuide, () => setShowIOSGuide(false), 'pwa-ios-guide');
 
   if (isInstalled) {
     if (compact) return null;

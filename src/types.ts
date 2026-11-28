@@ -133,6 +133,9 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  thinking?: string;
+  rawModelParts?: unknown[];
+  stopped?: boolean;
   createdAt: number;
   attachments?: ChatAttachment[];
   mentionedFiles?: string[];

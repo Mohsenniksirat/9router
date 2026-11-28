@@ -4,6 +4,18 @@ All notable changes to **9Router Android** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.6] - Draft (Stage 6: New Chat Access, Composer Newline, Android Back Navigation, Structured Chat Rendering & Provider Form Fixes)
+
+### Added
+- **Visible New Chat Access (`AgentView`)**: Added a prominent `New Chat` button (icon + label) directly in the main chat header and in the welcoming empty state alongside the recent sessions list, reusing existing session-creation logic while keeping any active stream/agent run undisturbed in its own session with a one-tap banner to return.
+- **Native Android Back Navigation (`@capacitor/app`, `src/lib/backNavigation.ts`, `src/App.tsx`)**: Added a single global native-only `backButton` listener backed by a LIFO overlay stack (`useBackOverlay`) and Files folder-up registry with exact priority: close topmost overlay → step up one folder in Files → switch to Agent tab → double-press-to-exit within 2 seconds (never exiting while a stream/agent run is active; no-op on web).
+- **Structured Chat Output (`AssistantMessageView`, `src/lib/chatMessageFormat.ts`)**: Added a collapsible, muted `Thinking` block above the answer (collapsed by default once answer text starts; supports Gemini `rawModelParts` thought parts, explicit thinking strings, and OpenAI-compatible `<think>`/`<thinking>`/`<thought>` blocks), per-model attempt sections with provider/model/status/latency chips and compact error details for fallback runs, per-section copy buttons, and horizontal-overflow guards.
+- **Provider Form Validation (`src/lib/providerFormValidation.ts`)**: Added pure validation keeping Base URL empty by default (using `https://api.example.com/v1` strictly as a placeholder), making models optional (saving `models: []` / `defaultModel: ''`), showing honest "No models yet" states in `SearchableModelPicker` and `RouterView`, and gracefully skipping zero-model targets in `AgentView`.
+- **Expanded Unit Tests**: Added `tests/chatMessageFormat.test.ts`, `tests/providerFormValidation.test.ts`, and `tests/backNavigation.test.ts`.
+
+### Changed
+- **Composer Enter Behaviour (`AgentView`)**: Removed Enter-to-send completely so both `Enter` and `Shift+Enter` (and Android soft-keyboard Return via `enterKeyHint="enter"`) insert newlines in an auto-growing textarea (LTR/RTL); sending happens exclusively via the in-chat Send button (and existing slash commands).
+
 ## [1.0.5] - Draft (Stage 5: Searchable Models, Keep-Alive Tabs, SAF Workspace, File Manager & CLI Console)
 
 ### Added

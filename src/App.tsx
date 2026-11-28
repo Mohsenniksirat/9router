@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapacitorApp } from '@capacitor/app';
 import {
   AlertTriangle,
   BarChart3,
@@ -21,6 +23,13 @@ import {
 import { AgentView } from './components/AgentView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  closeTopmostOverlay,
+  getOpenOverlayCount,
+  resolveBackAction,
+  stepUpFilesDirectory,
+  useBackOverlay,
+} from './lib/backNavigation';
 
 const FilesView = lazy(() =>
   import('./components/FilesView').then((m) => ({ default: m.FilesView }))
@@ -131,8 +140,18 @@ export default function App() {
   >(null);
   const [switchingWorkspaceRoot, setSwitchingWorkspaceRoot] = useState(false);
   const [workspaceSwitchNotice, setWorkspaceSwitchNotice] = useState<string | null>(null);
+  const [backToast, setBackToast] = useState<string | null>(null);
 
   const t = getCopy(settings.language);
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const agentRunningRef = useRef(agentRunning);
+  agentRunningRef.current = agentRunning;
+  const languageRef = useRef(settings.language);
+  languageRef.current = settings.language;
+  const lastBackPressRef = useRef<number>(0);
+  const backToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const selectTab = useCallback((tab: AppTab) => {
     setVisitedTabs((prev) => {
@@ -143,6 +162,86 @@ export default function App() {
     });
     setActiveTab(tab);
   }, []);
+
+  // Register App-level overlays on the global Android Back LIFO stack
+  useBackOverlay(
+    pendingRootSwitch !== null,
+    () => {
+      if (!switchingWorkspaceRoot) setPendingRootSwitch(null);
+    },
+    'app-root-switch'
+  );
+  useBackOverlay(showAboutModal, () => setShowAboutModal(false), 'app-about-modal');
+
+  // Single global Android hardware/gesture Back handler (no-op on web)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+
+    const showBackToastMessage = (msg: string) => {
+      setBackToast(msg);
+      if (backToastTimerRef.current) {
+        clearTimeout(backToastTimerRef.current);
+      }
+      backToastTimerRef.current = setTimeout(() => {
+        setBackToast(null);
+      }, 2100);
+    };
+
+    const listenerPromise = CapacitorApp.addListener('backButton', () => {
+      const hasOpenOverlay = getOpenOverlayCount() > 0;
+      if (hasOpenOverlay && closeTopmostOverlay()) {
+        return;
+      }
+
+      const currentTab = activeTabRef.current;
+      if (currentTab === 'files' && stepUpFilesDirectory()) {
+        return;
+      }
+
+      const now = Date.now();
+      const decision = resolveBackAction({
+        hasOpenOverlay: false,
+        activeTab: currentTab,
+        canFilesGoUp: false,
+        agentRunning: agentRunningRef.current,
+        now,
+        lastBackPressAt: lastBackPressRef.current,
+        exitWindowMs: 2000,
+      });
+
+      const copy = getCopy(languageRef.current);
+
+      if (decision === 'switch_to_agent') {
+        lastBackPressRef.current = 0;
+        selectTab('agent');
+        return;
+      }
+
+      if (decision === 'blocked_running') {
+        lastBackPressRef.current = 0;
+        showBackToastMessage(copy.common.backBlockedWhileRunning);
+        return;
+      }
+
+      if (decision === 'exit_app') {
+        lastBackPressRef.current = 0;
+        setBackToast(null);
+        void CapacitorApp.exitApp();
+        return;
+      }
+
+      // prompt_exit
+      lastBackPressRef.current = now;
+      showBackToastMessage(copy.common.pressBackAgainToExit);
+    });
+
+    return () => {
+      if (backToastTimerRef.current) {
+        clearTimeout(backToastTimerRef.current);
+      }
+      void listenerPromise.then((handle) => handle.remove());
+    };
+  }, [selectTab]);
 
   // Sync HTML dir, lang, dark class, Material You seed, and mobile theme-color meta
   useEffect(() => {
@@ -852,6 +951,16 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {backToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-8 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl bg-[var(--text-primary)] text-[var(--bg-canvas)] text-xs font-medium shadow-xl whitespace-nowrap pointer-events-none"
+        >
+          {backToast}
         </div>
       )}
 

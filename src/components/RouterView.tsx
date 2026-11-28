@@ -14,6 +14,12 @@ import {
 import { getCopy } from '../i18n';
 import { checkProviderHealth, discoverProviderModels } from '../lib/routerEngine';
 import { decryptSecret, encryptSecret, maskApiKey } from '../lib/cryptoVault';
+import { useBackOverlay } from '../lib/backNavigation';
+import {
+  BASE_URL_PLACEHOLDER,
+  validateProviderForm,
+  type ProviderFormErrors,
+} from '../lib/providerFormValidation';
 import { PROVIDER_PRESETS } from '../lib/storage';
 import type {
   ActiveRouteSelection,
@@ -55,6 +61,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
   const [provHeaders, setProvHeaders] = useState('');
   const [provInitialKey, setProvInitialKey] = useState('');
   const [provKind, setProvKind] = useState<ProviderConfig['kind']>('custom');
+  const [provFormErrors, setProvFormErrors] = useState<ProviderFormErrors>({});
 
   // Inline Add Key inputs keyed by providerId
   const [newKeyInput, setNewKeyInput] = useState<Record<string, { label: string; key: string }>>({});
@@ -85,6 +92,9 @@ export const RouterView: React.FC<RouterViewProps> = ({
     },
   ]);
 
+  useBackOverlay(showAddProvider, () => setShowAddProvider(false), 'router-add-provider');
+  useBackOverlay(showAddCombo, () => setShowAddCombo(false), 'router-add-combo');
+
   const notify = (text: string, ok = true) => {
     setFeedbackMsg({ text, ok });
     setTimeout(() => setFeedbackMsg(null), 4200);
@@ -97,32 +107,31 @@ export const RouterView: React.FC<RouterViewProps> = ({
     setProvKind(preset.kind);
     setProvHeaders('');
     setProvInitialKey('');
+    setProvFormErrors({});
     setShowAddProvider(true);
   };
 
   const handleSaveCustomProvider = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!provName.trim() || !provBaseUrl.trim()) return;
-
-    let parsedHeaders: Record<string, string> | undefined;
-    if (provHeaders.trim()) {
-      try {
-        const obj = JSON.parse(provHeaders);
-        if (obj && typeof obj === 'object') parsedHeaders = obj;
-      } catch {
+    const validation = validateProviderForm({
+      name: provName,
+      baseUrl: provBaseUrl,
+      modelsInput: provModels,
+      customHeadersInput: provHeaders,
+    });
+    if (!validation.valid || !validation.normalized) {
+      setProvFormErrors(validation.errors);
+      if (validation.errors.customHeaders) {
         notify(
-          language === 'fa' ? 'فرمت JSON هدرها معتبر نیست' : 'Invalid JSON in custom headers',
+          language === 'fa' ? 'فرمت JSON هدرها معتبر نیست' : validation.errors.customHeaders,
           false
         );
-        return;
       }
+      return;
     }
 
-    const models = provModels
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const finalModels = models.length ? models : ['auto'];
+    setProvFormErrors({});
+    const { name, baseUrl, models, defaultModel, customHeaders } = validation.normalized;
 
     const keys: ProviderKeyEntry[] = [];
     if (provInitialKey.trim()) {
@@ -139,14 +148,14 @@ export const RouterView: React.FC<RouterViewProps> = ({
 
     const created: ProviderConfig = {
       id: `prov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: provName.trim(),
+      name,
       kind: provKind,
-      baseUrl: provBaseUrl.trim().replace(/\/+$/, ''),
-      models: finalModels,
-      defaultModel: finalModels[0],
+      baseUrl,
+      models,
+      defaultModel,
       keyStrategy: 'round-robin',
       roundRobinIndex: 0,
-      customHeaders: parsedHeaders,
+      customHeaders,
       keys,
       enabled: true,
     };
@@ -158,6 +167,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
     setProvModels('');
     setProvHeaders('');
     setProvInitialKey('');
+    setProvFormErrors({});
     notify(language === 'fa' ? `ارائه‌دهنده ${created.name} اضافه شد` : `Added ${created.name}`);
   };
 
@@ -214,12 +224,14 @@ export const RouterView: React.FC<RouterViewProps> = ({
             data.models && data.models.length > 0
               ? Array.from(new Set([...data.models, ...p.models])).slice(0, 80)
               : p.models;
+          const nextDefaultModel = p.defaultModel || mergedModels[0] || '';
           if (!effectiveKey) {
-            return { ...p, models: mergedModels };
+            return { ...p, models: mergedModels, defaultModel: nextDefaultModel };
           }
           return {
             ...p,
             models: mergedModels,
+            defaultModel: nextDefaultModel,
             keys: p.keys.map((k) =>
               k.id === effectiveKey.id
                 ? {
@@ -238,6 +250,19 @@ export const RouterView: React.FC<RouterViewProps> = ({
           };
         })
       );
+      if (
+        data.models &&
+        data.models.length > 0 &&
+        activeRoute.type === 'provider' &&
+        activeRoute.providerId === provider.id &&
+        !activeRoute.model
+      ) {
+        onSelectActiveRoute({
+          type: 'provider',
+          providerId: provider.id,
+          model: data.models[0],
+        });
+      }
 
       const summary = `${data.message}${data.latencyMs ? ` (${data.latencyMs}ms)` : ''}`;
       setProviderStatus((prev) => ({
@@ -280,19 +305,33 @@ export const RouterView: React.FC<RouterViewProps> = ({
         return;
       }
 
+      const nextDefaultModel = data.models.includes(provider.defaultModel)
+        ? provider.defaultModel
+        : data.models[0] || provider.defaultModel;
+
       onUpdateProviders(
         providers.map((p) =>
           p.id === provider.id
             ? {
                 ...p,
                 models: Array.from(new Set([...data.models, ...p.models])).slice(0, 100),
-                defaultModel: data.models.includes(p.defaultModel)
-                  ? p.defaultModel
-                  : data.models[0] || p.defaultModel,
+                defaultModel: nextDefaultModel,
               }
             : p
         )
       );
+      if (
+        activeRoute.type === 'provider' &&
+        activeRoute.providerId === provider.id &&
+        !activeRoute.model &&
+        nextDefaultModel
+      ) {
+        onSelectActiveRoute({
+          type: 'provider',
+          providerId: provider.id,
+          model: nextDefaultModel,
+        });
+      }
       const okMsg =
         language === 'fa'
           ? `${data.models.length} مدل از ${provider.name} کشف شد (${data.latencyMs}ms)`
@@ -475,11 +514,12 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   type="button"
                   onClick={() => {
                     setProvName('');
-                    setProvBaseUrl('https://');
+                    setProvBaseUrl('');
                     setProvModels('');
                     setProvHeaders('');
                     setProvInitialKey('');
                     setProvKind('custom');
+                    setProvFormErrors({});
                     setShowAddProvider(true);
                   }}
                   className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold hover:opacity-90 transition-opacity whitespace-nowrap"
@@ -531,9 +571,11 @@ export const RouterView: React.FC<RouterViewProps> = ({
                           >
                             {isBuiltIn
                               ? hasConfiguredKey
-                                ? `· ${t.router.builtInBadge} · ${provider.models.length} models`
+                                ? `· ${t.router.builtInBadge} · ${provider.models.length} ${t.router.modelsFound}`
                                 : `· ${t.router.notConfigured}`
-                              : `· ${provider.models.length} models`}
+                              : provider.models.length > 0
+                                ? `· ${provider.models.length} ${t.router.modelsFound}`
+                                : `· ${t.router.noModelsYet}`}
                           </span>
                         </div>
                         {provider.baseUrl && (
@@ -1013,10 +1055,16 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   type="text"
                   required
                   value={provName}
-                  onChange={(e) => setProvName(e.target.value)}
+                  onChange={(e) => {
+                    setProvName(e.target.value);
+                    if (provFormErrors.name) setProvFormErrors((p) => ({ ...p, name: undefined }));
+                  }}
                   placeholder="e.g. DeepSeek, OpenRouter, My Custom Gateway"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)]"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
+                {provFormErrors.name && (
+                  <p className="mt-1 text-xs text-red-500">{provFormErrors.name}</p>
+                )}
               </div>
 
               <div>
@@ -1028,10 +1076,17 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   dir="ltr"
                   required
                   value={provBaseUrl}
-                  onChange={(e) => setProvBaseUrl(e.target.value)}
-                  placeholder="https://api.example.com/v1"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                  onChange={(e) => {
+                    setProvBaseUrl(e.target.value);
+                    if (provFormErrors.baseUrl)
+                      setProvFormErrors((p) => ({ ...p, baseUrl: undefined }));
+                  }}
+                  placeholder={BASE_URL_PLACEHOLDER}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
+                {provFormErrors.baseUrl && (
+                  <p className="mt-1 text-xs text-red-500">{provFormErrors.baseUrl}</p>
+                )}
               </div>
 
               <div>
@@ -1044,7 +1099,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   value={provModels}
                   onChange={(e) => setProvModels(e.target.value)}
                   placeholder="deepseek-chat, llama-3.3-70b-versatile"
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
 
@@ -1058,7 +1113,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   value={provInitialKey}
                   onChange={(e) => setProvInitialKey(e.target.value)}
                   placeholder="sk-..."
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
               </div>
 
@@ -1070,10 +1125,17 @@ export const RouterView: React.FC<RouterViewProps> = ({
                   dir="ltr"
                   rows={2}
                   value={provHeaders}
-                  onChange={(e) => setProvHeaders(e.target.value)}
+                  onChange={(e) => {
+                    setProvHeaders(e.target.value);
+                    if (provFormErrors.customHeaders)
+                      setProvFormErrors((p) => ({ ...p, customHeaders: undefined }));
+                  }}
                   placeholder='{"HTTP-Referer": "https://9router.app"}'
-                  className="w-full p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-xs text-[var(--text-primary)]"
+                  className="w-full p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                 />
+                {provFormErrors.customHeaders && (
+                  <p className="mt-1 text-xs text-red-500">{provFormErrors.customHeaders}</p>
+                )}
               </div>
             </div>
 
@@ -1160,7 +1222,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
                                 ? {
                                     ...item,
                                     providerId: e.target.value,
-                                    model: nextProv?.defaultModel || 'auto',
+                                    model: nextProv?.defaultModel || '',
                                   }
                                 : item
                             )

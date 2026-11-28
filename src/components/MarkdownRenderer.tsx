@@ -74,7 +74,7 @@ const CodeBlock: React.FC<{ className?: string; children?: React.ReactNode }> = 
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) => {
   return (
-    <div className="space-y-2.5 text-[15px] leading-7 text-[var(--text-primary)] break-words">
+    <div className="space-y-2.5 text-[15px] leading-7 text-[var(--text-primary)] break-words [overflow-wrap:anywhere] min-w-0 max-w-full">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{

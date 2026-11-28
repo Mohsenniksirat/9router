@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { getCopy } from '../i18n';
+import { useBackOverlay } from '../lib/backNavigation';
 import {
   applyPwaUpdate,
   getPwaStatus,
@@ -54,6 +55,8 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncedNotice, setSyncedNotice] = useState(false);
+
+  useBackOverlay(drawerOpen, () => setDrawerOpen(false), 'offline-queue-drawer');
 
   useEffect(() => {
     const unsubQueue = subscribeOfflineQueue(setQueuedOps);
