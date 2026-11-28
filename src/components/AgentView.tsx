@@ -36,10 +36,13 @@ import {
 } from '../lib/agentTools';
 import {
   routeChatRequest,
+  routeChatStreamRequest,
+  StreamAbortedError,
   transcribeAudioWithProvider,
   type IncomingMessage,
   type RouteAttemptLog,
 } from '../lib/routerEngine';
+import { applyHistoryTokenBudget } from '../lib/historyBudget';
 import { decryptSecret } from '../lib/cryptoVault';
 import {
   exportWorkspaceAsZip,
@@ -229,6 +232,7 @@ export const AgentView: React.FC<AgentViewProps> = ({
   }, [promptHistory, historySearch]);
 
   const abortRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const sessionRef = useRef(activeSession);
   sessionRef.current = activeSession;
   const providersRef = useRef(providers);
@@ -617,13 +621,11 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
       onUpdateSession(currentSession);
     };
 
-    // Build LLM conversation history for the multi-step agent loop
-    const apiMessages: IncomingMessage[] = activeSession.messages
-      .slice(-14)
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+    // Build full conversation history; trimmed per-step via token-budget helper (24k est. tokens)
+    const apiMessages: IncomingMessage[] = activeSession.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
 
     // Include inline text files attached by user
     const textFilesPrompt = currentAttachments
@@ -650,22 +652,46 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         })),
     });
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
       let totalRtkSaved = 0;
-      const maxSteps = currentSession.agentMode === 'off' ? 1 : 7;
+      const isPlainChatStream = currentSession.agentMode === 'off';
+      const maxSteps = isPlainChatStream ? 1 : 7;
 
       for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
-        if (abortRef.current) break;
+        if (abortRef.current || controller.signal.aborted) break;
 
         const targets = await buildTargetsForRequest();
+        const systemInstruction = buildSystemInstruction(currentSession.agentMode);
+        const budgeted = applyHistoryTokenBudget(apiMessages, systemInstruction);
+
         let data;
         try {
-          data = await routeChatRequest({
-            targets,
-            messages: apiMessages,
-            systemInstruction: buildSystemInstruction(currentSession.agentMode),
-            agentMode: currentSession.agentMode,
-          });
+          if (isPlainChatStream) {
+            data = await routeChatStreamRequest({
+              targets,
+              messages: budgeted.messages,
+              systemInstruction,
+              agentMode: 'off',
+              signal: controller.signal,
+              onToken: (chunk) => {
+                if (!chunk) return;
+                updateAssistantMessage((m) => ({
+                  ...m,
+                  content: m.content + chunk,
+                }));
+              },
+            });
+          } else {
+            data = await routeChatRequest({
+              targets,
+              messages: budgeted.messages,
+              systemInstruction,
+              agentMode: currentSession.agentMode,
+            });
+          }
         } catch (routeErr) {
           const errAttempts =
             typeof routeErr === 'object' && routeErr !== null && 'attempts' in routeErr
@@ -674,6 +700,16 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           if (errAttempts.length > 0) {
             applyAttemptTelemetryToProviders(errAttempts);
           }
+
+          // User clicked Stop: preserve already-streamed partial text without showing an error
+          if (
+            controller.signal.aborted ||
+            routeErr instanceof StreamAbortedError ||
+            (routeErr instanceof Error && routeErr.name === 'AbortError')
+          ) {
+            break;
+          }
+
           const errText =
             routeErr instanceof Error ? routeErr.message : 'Routing request failed';
           updateAssistantMessage((m) => ({
@@ -723,7 +759,13 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         const toolCalls = data.toolCalls ?? [];
         updateAssistantMessage((m) => ({
           ...m,
-          content: data.text ? (m.content ? `${m.content}\n\n${data.text}` : data.text) : m.content,
+          content: isPlainChatStream
+            ? data.text || m.content
+            : data.text
+              ? m.content
+                ? `${m.content}\n\n${data.text}`
+                : data.text
+              : m.content,
           routing: {
             providerName: data.providerName,
             model: data.model,
@@ -893,6 +935,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         error: err instanceof Error ? err.message : 'Unexpected agent error',
       }));
     } finally {
+      abortControllerRef.current = null;
       setIsBusy(false);
       setPendingApproval(null);
     }
@@ -1556,6 +1599,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                     type="button"
                     onClick={() => {
                       abortRef.current = true;
+                      abortControllerRef.current?.abort();
                       if (pendingApproval) pendingApproval.resolve('reject');
                     }}
                     className="min-h-[42px] px-4 rounded-2xl bg-red-500/15 text-red-500 text-xs font-semibold inline-flex items-center gap-1.5"

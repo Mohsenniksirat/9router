@@ -3,25 +3,35 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   FolderCode,
   Globe,
   Info,
+  Loader2,
   Lock,
   Moon,
   Network,
   Sun,
   Terminal,
 } from 'lucide-react';
-import { About } from './components/About';
 import { AgentView } from './components/AgentView';
-import { FilesView } from './components/FilesView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { RouterView } from './components/RouterView';
-import { StatsMoreView } from './components/StatsMoreView';
+
+const FilesView = lazy(() =>
+  import('./components/FilesView').then((m) => ({ default: m.FilesView }))
+);
+const RouterView = lazy(() =>
+  import('./components/RouterView').then((m) => ({ default: m.RouterView }))
+);
+const StatsMoreView = lazy(() =>
+  import('./components/StatsMoreView').then((m) => ({ default: m.StatsMoreView }))
+);
+const About = lazy(() =>
+  import('./components/About').then((m) => ({ default: m.About }))
+);
 import { getCopy } from './i18n';
 import {
   getVaultMigrationWarnings,
@@ -533,43 +543,67 @@ export default function App() {
           )}
 
           {activeTab === 'files' && (
-            <FilesView
-              language={settings.language}
-              nodes={workspaceNodes}
-              checkpoints={checkpoints}
-              onRefreshWorkspace={refreshWorkspace}
-              onSendFileToAgent={handleSendFileToAgent}
-              pendingMigration={pendingMigration}
-              migratingWorkspace={migratingWorkspace}
-              onRunMigration={handleRunNativeMigration}
-              onDismissMigration={handleDismissNativeMigration}
-            />
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                </div>
+              }
+            >
+              <FilesView
+                language={settings.language}
+                nodes={workspaceNodes}
+                checkpoints={checkpoints}
+                onRefreshWorkspace={refreshWorkspace}
+                onSendFileToAgent={handleSendFileToAgent}
+                pendingMigration={pendingMigration}
+                migratingWorkspace={migratingWorkspace}
+                onRunMigration={handleRunNativeMigration}
+                onDismissMigration={handleDismissNativeMigration}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'router' && (
-            <RouterView
-              language={settings.language}
-              providers={providers}
-              combos={combos}
-              activeRoute={activeRoute}
-              onUpdateProviders={handleUpdateProviders}
-              onUpdateCombos={handleUpdateCombos}
-              onSelectActiveRoute={handleSelectActiveRoute}
-            />
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                </div>
+              }
+            >
+              <RouterView
+                language={settings.language}
+                providers={providers}
+                combos={combos}
+                activeRoute={activeRoute}
+                onUpdateProviders={handleUpdateProviders}
+                onUpdateCombos={handleUpdateCombos}
+                onSelectActiveRoute={handleSelectActiveRoute}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'stats' && (
-            <StatsMoreView
-              settings={settings}
-              usageLogs={usageLogs}
-              providers={providers}
-              vaultWarnings={vaultWarnings}
-              onUpdateSettings={setSettings}
-              onUpdateProviders={handleUpdateProviders}
-              onClearLogs={handleClearLogs}
-              onVaultWarningsChange={setVaultWarnings}
-              onLockVault={handleLockVault}
-            />
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)]">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                </div>
+              }
+            >
+              <StatsMoreView
+                settings={settings}
+                usageLogs={usageLogs}
+                providers={providers}
+                vaultWarnings={vaultWarnings}
+                onUpdateSettings={setSettings}
+                onUpdateProviders={handleUpdateProviders}
+                onClearLogs={handleClearLogs}
+                onVaultWarningsChange={setVaultWarnings}
+                onLockVault={handleLockVault}
+              />
+            </Suspense>
           )}
         </main>
       </div>
@@ -606,11 +640,13 @@ export default function App() {
       <OfflineIndicator language={settings.language} />
 
       {showAboutModal && (
-        <About
-          language={settings.language}
-          variant="modal"
-          onClose={() => setShowAboutModal(false)}
-        />
+        <Suspense fallback={null}>
+          <About
+            language={settings.language}
+            variant="modal"
+            onClose={() => setShowAboutModal(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

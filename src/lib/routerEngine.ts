@@ -1,4 +1,8 @@
 import type { AgentMode } from '../types';
+import {
+  createGeminiSseStreamAccumulator,
+  createOpenAISseStreamAccumulator,
+} from './sseParser';
 
 export interface IncomingAttachment {
   name: string;
@@ -38,6 +42,23 @@ export interface RouterChatRequest {
   messages: IncomingMessage[];
   systemInstruction: string;
   agentMode: AgentMode;
+}
+
+export interface RouterChatStreamRequest extends RouterChatRequest {
+  onToken: (textChunk: string) => void;
+  signal?: AbortSignal;
+}
+
+export class StreamAbortedError extends Error {
+  readonly partialText: string;
+  readonly attempts: RouteAttemptLog[];
+
+  constructor(partialText: string, attempts: RouteAttemptLog[]) {
+    super('Stream aborted by user');
+    this.name = 'AbortError';
+    this.partialText = partialText;
+    this.attempts = attempts;
+  }
 }
 
 export interface RouteAttemptLog {
@@ -852,6 +873,595 @@ export async function routeChatRequest(req: RouterChatRequest): Promise<RouterCh
           error: msg.slice(0, 220),
         });
         lastError = msg;
+      }
+    }
+  }
+
+  const finalErr = new Error(lastError) as Error & { attempts?: RouteAttemptLog[] };
+  finalErr.attempts = attempts;
+  throw finalErr;
+}
+
+function createLinkedAbortController(
+  externalSignal?: AbortSignal,
+  timeoutMs = 90_000
+): {
+  controller: AbortController;
+  cleanup: () => void;
+  isExternallyAborted: () => boolean;
+} {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timeout);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+    isExternallyAborted: () => Boolean(externalSignal?.aborted),
+  };
+}
+
+function buildGeminiContents(messages: IncomingMessage[]) {
+  type GeminiPart = Record<string, unknown>;
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiPart[] }> = [];
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      const parts: GeminiPart[] = [];
+      if (msg.attachments && msg.attachments.length > 0) {
+        for (const att of msg.attachments) {
+          if (att.mimeType.startsWith('image/') || att.mimeType.startsWith('audio/')) {
+            parts.push({
+              inlineData: {
+                mimeType: att.mimeType,
+                data: att.dataBase64,
+              },
+            });
+          }
+        }
+      }
+      if (msg.content) {
+        parts.push({ text: msg.content });
+      }
+      if (parts.length > 0) {
+        contents.push({ role: 'user', parts });
+      }
+    } else if (msg.role === 'assistant') {
+      const parts: GeminiPart[] = [];
+      if (msg.content) parts.push({ text: msg.content });
+      if (parts.length > 0) {
+        contents.push({ role: 'model', parts });
+      }
+    }
+  }
+
+  return contents;
+}
+
+function buildOpenAIMessages(messages: IncomingMessage[], systemInstruction: string) {
+  const openAIMessages: Array<Record<string, unknown>> = [
+    { role: 'system', content: systemInstruction },
+  ];
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      const imageAttachments = (msg.attachments ?? []).filter((a) =>
+        a.mimeType.startsWith('image/')
+      );
+      if (imageAttachments.length > 0) {
+        const contentParts: Array<Record<string, unknown>> = [];
+        if (msg.content) {
+          contentParts.push({ type: 'text', text: msg.content });
+        }
+        for (const img of imageAttachments) {
+          contentParts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
+          });
+        }
+        openAIMessages.push({ role: 'user', content: contentParts });
+      } else {
+        openAIMessages.push({ role: 'user', content: msg.content });
+      }
+    } else if (msg.role === 'assistant') {
+      openAIMessages.push({
+        role: 'assistant',
+        content: msg.content || '',
+      });
+    }
+  }
+
+  return openAIMessages;
+}
+
+async function callGeminiStreamDirect(
+  target: RouteTarget,
+  apiKey: string,
+  keyId: string | undefined,
+  messages: IncomingMessage[],
+  systemInstruction: string,
+  onToken: (textChunk: string) => void,
+  externalSignal?: AbortSignal
+): Promise<Omit<RouterChatResponse, 'attempts'>> {
+  const start = Date.now();
+  const modelName = (target.model || 'gemini-2.5-flash').replace(/^models\//, '');
+  const endpoint = `${GEMINI_API_BASE}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`;
+
+  const body: Record<string, unknown> = {
+    contents: buildGeminiContents(messages),
+    ...(systemInstruction
+      ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+      : {}),
+  };
+
+  const { controller, cleanup, isExternallyAborted } = createLinkedAbortController(externalSignal);
+  let emittedAnyToken = false;
+  let partialText = '';
+
+  const wrappedOnToken = (chunk: string) => {
+    emittedAnyToken = true;
+    partialText += chunk;
+    onToken(chunk);
+  };
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        'x-goog-api-key': apiKey,
+        ...sanitizeClientHeaders(target.customHeaders),
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const { parsed, rawText } = await parseJsonSafely<{ error?: { message?: string } }>(res);
+      const apiErr = parsed?.error?.message || rawText.slice(0, 260) || res.statusText;
+      const errObj = new Error(`HTTP ${res.status}: ${apiErr}`) as Error & { httpStatus?: number };
+      errObj.httpStatus = res.status;
+      throw errObj;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.body || contentType.includes('application/json')) {
+      const { parsed, isHtml } = await parseJsonSafely<{
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      }>(res);
+      if (isHtml || !parsed) {
+        throw new Error('Gemini API returned a non-JSON response.');
+      }
+      const text = (parsed.candidates?.[0]?.content?.parts ?? [])
+        .map((p) => (typeof p.text === 'string' ? p.text : ''))
+        .join('');
+      if (text) wrappedOnToken(text);
+      const promptTokens = parsed.usageMetadata?.promptTokenCount ?? 0;
+      const completionTokens = parsed.usageMetadata?.candidatesTokenCount ?? 0;
+      const totalTokens = parsed.usageMetadata?.totalTokenCount ?? promptTokens + completionTokens;
+      return {
+        text,
+        toolCalls: [],
+        providerId: target.providerId,
+        providerName: target.providerName,
+        model: modelName,
+        usedKeyId: keyId,
+        latencyMs: Date.now() - start,
+        usage: { promptTokens, completionTokens, totalTokens },
+      };
+    }
+
+    const acc = createGeminiSseStreamAccumulator(wrappedOnToken);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        acc.push(decoder.decode(value, { stream: true }));
+      }
+      acc.push(decoder.decode());
+    } finally {
+      reader.releaseLock();
+    }
+
+    const final = acc.finish();
+    return {
+      text: final.text,
+      toolCalls: [],
+      providerId: target.providerId,
+      providerName: target.providerName,
+      model: modelName,
+      usedKeyId: keyId,
+      latencyMs: Date.now() - start,
+      usage: final.usage,
+    };
+  } catch (err) {
+    if (isExternallyAborted()) {
+      throw new StreamAbortedError(partialText, []);
+    }
+    const wrapped = (
+      err instanceof Error ? err : new Error('Gemini stream request failed')
+    ) as Error & { emittedTokens?: boolean; partialText?: string };
+    wrapped.emittedTokens = emittedAnyToken;
+    wrapped.partialText = partialText;
+    throw wrapped;
+  } finally {
+    cleanup();
+  }
+}
+
+async function callOpenAICompatibleStreamDirect(
+  target: RouteTarget,
+  apiKey: string,
+  keyId: string | undefined,
+  messages: IncomingMessage[],
+  systemInstruction: string,
+  includeUsageOption: boolean,
+  onToken: (textChunk: string) => void,
+  externalSignal?: AbortSignal
+): Promise<Omit<RouterChatResponse, 'attempts'>> {
+  const start = Date.now();
+  if (!target.baseUrl) {
+    throw new Error('Base URL is required for custom/external provider');
+  }
+
+  const endpointUrl = normalizeEndpoint(target.baseUrl, '/chat/completions');
+  const customHeaders = sanitizeClientHeaders(target.customHeaders);
+  const body: Record<string, unknown> = {
+    model: target.model,
+    messages: buildOpenAIMessages(messages, systemInstruction),
+    stream: true,
+    ...(includeUsageOption ? { stream_options: { include_usage: true } } : {}),
+  };
+
+  const { controller, cleanup, isExternallyAborted } = createLinkedAbortController(externalSignal);
+  let emittedAnyToken = false;
+  let partialText = '';
+
+  const wrappedOnToken = (chunk: string) => {
+    emittedAnyToken = true;
+    partialText += chunk;
+    onToken(chunk);
+  };
+
+  try {
+    const res = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream, application/json',
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        ...customHeaders,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const { parsed, rawText } = await parseJsonSafely<{
+        error?: { message?: string } | string;
+      }>(res);
+      const apiErr =
+        typeof parsed?.error === 'string'
+          ? parsed.error
+          : parsed?.error?.message || rawText.slice(0, 260) || res.statusText;
+      const errObj = new Error(`HTTP ${res.status}: ${apiErr}`) as Error & { httpStatus?: number };
+      errObj.httpStatus = res.status;
+      throw errObj;
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.body || contentType.includes('application/json')) {
+      const { parsed, isHtml } = await parseJsonSafely<{
+        choices?: Array<{ message?: { content?: string | null } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      }>(res);
+      if (isHtml || !parsed) {
+        throw new Error(
+          `Endpoint returned non-JSON response (${endpointUrl}). Verify the Base URL.`
+        );
+      }
+      const text = typeof parsed.choices?.[0]?.message?.content === 'string'
+        ? parsed.choices[0].message.content
+        : '';
+      if (text) wrappedOnToken(text);
+      const promptTokens = parsed.usage?.prompt_tokens ?? 0;
+      const completionTokens = parsed.usage?.completion_tokens ?? 0;
+      const totalTokens = parsed.usage?.total_tokens ?? promptTokens + completionTokens;
+      return {
+        text,
+        toolCalls: [],
+        providerId: target.providerId,
+        providerName: target.providerName,
+        model: target.model,
+        usedKeyId: keyId,
+        latencyMs: Date.now() - start,
+        usage: { promptTokens, completionTokens, totalTokens },
+      };
+    }
+
+    const acc = createOpenAISseStreamAccumulator(wrappedOnToken);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        acc.push(decoder.decode(value, { stream: true }));
+      }
+      acc.push(decoder.decode());
+    } finally {
+      reader.releaseLock();
+    }
+
+    const final = acc.finish();
+    return {
+      text: final.text,
+      toolCalls: [],
+      providerId: target.providerId,
+      providerName: target.providerName,
+      model: target.model,
+      usedKeyId: keyId,
+      latencyMs: Date.now() - start,
+      usage: final.usage,
+    };
+  } catch (err) {
+    if (isExternallyAborted()) {
+      throw new StreamAbortedError(partialText, []);
+    }
+    const wrapped = (
+      err instanceof Error ? err : new Error('Upstream stream request failed')
+    ) as Error & { emittedTokens?: boolean; partialText?: string };
+    wrapped.emittedTokens = emittedAnyToken;
+    wrapped.partialText = partialText;
+    throw wrapped;
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * Streaming variant of `routeChatRequest` for plain chat mode (`agentMode === 'off'`).
+ * - Falls back to subsequent keys/targets ONLY if a target fails before any token is emitted.
+ * - Once tokens have been emitted to the UI, never silently restarts with another provider;
+ *   surfaces the error on the partial message instead.
+ * - Agent modes (`plan` / `build`) delegate directly to non-streaming `routeChatRequest`.
+ */
+export async function routeChatStreamRequest(
+  req: RouterChatStreamRequest
+): Promise<RouterChatResponse> {
+  if (req.agentMode !== 'off') {
+    return routeChatRequest(req);
+  }
+
+  const attempts: RouteAttemptLog[] = [];
+  let lastError = 'No configured provider targets available. Add an API key in Router settings.';
+
+  for (const target of req.targets) {
+    if (req.signal?.aborted) {
+      throw new StreamAbortedError('', attempts);
+    }
+
+    if (target.kind === 'built-in-gemini') {
+      const validKeys = (target.keys ?? []).filter((k) => Boolean(k.apiKey?.trim()));
+      if (validKeys.length === 0) {
+        const msg =
+          'Gemini provider is not configured. Add your own Gemini API key in Router settings.';
+        attempts.push({
+          providerId: target.providerId,
+          providerName: target.providerName,
+          model: target.model,
+          status: 'failed',
+          httpStatus: 401,
+          latencyMs: 0,
+          error: msg,
+        });
+        lastError = msg;
+        continue;
+      }
+
+      for (const keyEntry of validKeys) {
+        if (req.signal?.aborted) {
+          throw new StreamAbortedError('', attempts);
+        }
+        const start = Date.now();
+        try {
+          const result = await callGeminiStreamDirect(
+            target,
+            keyEntry.apiKey.trim(),
+            keyEntry.id,
+            req.messages,
+            req.systemInstruction,
+            req.onToken,
+            req.signal
+          );
+          attempts.push({
+            providerId: target.providerId,
+            providerName: target.providerName,
+            model: result.model,
+            keyId: keyEntry.id,
+            status: 'success',
+            httpStatus: 200,
+            latencyMs: result.latencyMs,
+          });
+          return { ...result, attempts };
+        } catch (err) {
+          if (err instanceof StreamAbortedError || req.signal?.aborted) {
+            const partial = err instanceof StreamAbortedError ? err.partialText : '';
+            throw new StreamAbortedError(partial, attempts);
+          }
+
+          const httpStatus =
+            typeof err === 'object' && err !== null && 'httpStatus' in err
+              ? Number((err as { httpStatus?: number }).httpStatus)
+              : undefined;
+          const emittedTokens =
+            typeof err === 'object' && err !== null && 'emittedTokens' in err
+              ? Boolean((err as { emittedTokens?: boolean }).emittedTokens)
+              : false;
+          const msg = err instanceof Error ? err.message : 'Gemini stream failed';
+          const is429 =
+            httpStatus === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+
+          attempts.push({
+            providerId: target.providerId,
+            providerName: target.providerName,
+            model: target.model,
+            keyId: keyEntry.id,
+            status: is429 ? 'rate_limited' : 'failed',
+            httpStatus,
+            latencyMs: Date.now() - start,
+            error: msg.slice(0, 220),
+          });
+          lastError = msg;
+
+          // Never silently restart mid-answer once tokens reached the UI
+          if (emittedTokens) {
+            const partialErr = new Error(msg) as Error & {
+              attempts?: RouteAttemptLog[];
+              emittedTokens?: boolean;
+            };
+            partialErr.attempts = attempts;
+            partialErr.emittedTokens = true;
+            throw partialErr;
+          }
+        }
+      }
+      continue;
+    }
+
+    // OpenAI-compatible / Cloudflare Worker / Custom provider streaming
+    const keyEntries =
+      target.keys && target.keys.length > 0 ? target.keys : [{ id: 'no-key', apiKey: '' }];
+
+    for (const keyEntry of keyEntries) {
+      if (req.signal?.aborted) {
+        throw new StreamAbortedError('', attempts);
+      }
+      const start = Date.now();
+      try {
+        let result: Omit<RouterChatResponse, 'attempts'>;
+        try {
+          result = await callOpenAICompatibleStreamDirect(
+            target,
+            keyEntry.apiKey,
+            keyEntry.id === 'no-key' ? undefined : keyEntry.id,
+            req.messages,
+            req.systemInstruction,
+            true,
+            req.onToken,
+            req.signal
+          );
+        } catch (firstErr) {
+          if (firstErr instanceof StreamAbortedError || req.signal?.aborted) {
+            throw firstErr;
+          }
+          const emitted =
+            typeof firstErr === 'object' && firstErr !== null && 'emittedTokens' in firstErr
+              ? Boolean((firstErr as { emittedTokens?: boolean }).emittedTokens)
+              : false;
+          const status =
+            typeof firstErr === 'object' && firstErr !== null && 'httpStatus' in firstErr
+              ? Number((firstErr as { httpStatus?: number }).httpStatus)
+              : 0;
+          const firstMsg = firstErr instanceof Error ? firstErr.message : '';
+          // Retry once without stream_options if gateway rejects stream_options before emitting any token
+          if (
+            !emitted &&
+            (status === 400 || status === 422) &&
+            /stream_options|include_usage|unknown|unrecognized|extra_forbidden/i.test(firstMsg)
+          ) {
+            result = await callOpenAICompatibleStreamDirect(
+              target,
+              keyEntry.apiKey,
+              keyEntry.id === 'no-key' ? undefined : keyEntry.id,
+              req.messages,
+              req.systemInstruction,
+              false,
+              req.onToken,
+              req.signal
+            );
+          } else {
+            throw firstErr;
+          }
+        }
+
+        attempts.push({
+          providerId: target.providerId,
+          providerName: target.providerName,
+          model: target.model,
+          keyId: keyEntry.id === 'no-key' ? undefined : keyEntry.id,
+          status: 'success',
+          httpStatus: 200,
+          latencyMs: result.latencyMs,
+        });
+        return { ...result, attempts };
+      } catch (err) {
+        if (err instanceof StreamAbortedError || req.signal?.aborted) {
+          const partial = err instanceof StreamAbortedError ? err.partialText : '';
+          throw new StreamAbortedError(partial, attempts);
+        }
+
+        const httpStatus =
+          typeof err === 'object' && err !== null && 'httpStatus' in err
+            ? Number((err as { httpStatus?: number }).httpStatus)
+            : undefined;
+        const emittedTokens =
+          typeof err === 'object' && err !== null && 'emittedTokens' in err
+            ? Boolean((err as { emittedTokens?: boolean }).emittedTokens)
+            : false;
+        const msg = err instanceof Error ? err.message : 'Upstream stream request failed';
+        const isRateLimited = httpStatus === 429 || msg.includes('429');
+
+        attempts.push({
+          providerId: target.providerId,
+          providerName: target.providerName,
+          model: target.model,
+          keyId: keyEntry.id === 'no-key' ? undefined : keyEntry.id,
+          status: isRateLimited ? 'rate_limited' : 'failed',
+          httpStatus,
+          latencyMs: Date.now() - start,
+          error: msg.slice(0, 220),
+        });
+        lastError = msg;
+
+        // Never silently restart mid-answer once tokens reached the UI
+        if (emittedTokens) {
+          const partialErr = new Error(msg) as Error & {
+            attempts?: RouteAttemptLog[];
+            emittedTokens?: boolean;
+          };
+          partialErr.attempts = attempts;
+          partialErr.emittedTokens = true;
+          throw partialErr;
+        }
       }
     }
   }

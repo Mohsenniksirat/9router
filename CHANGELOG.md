@@ -4,6 +4,16 @@ All notable changes to **9Router Android** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.4] - Draft (Stage 4: Streaming Chat, Token-Budget History & Code Splitting)
+
+### Added
+- **Streaming Plain Chat Mode (`routeChatStreamRequest`, `src/lib/sseParser.ts`)**: Streams tokens incrementally in plain chat mode (`agentMode === 'off'`) for both OpenAI-compatible providers (`stream: true`, `stream_options: { include_usage: true }`) and Gemini (`streamGenerateContent?alt=sse`), with real `AbortController` stream cancellation from the Stop button while preserving partial text. Fallback retries remain active before the first token and stop silently restarting once tokens have been emitted.
+- **Token-Budget History (`src/lib/historyBudget.ts`)**: Replaced the fixed `.slice(-14)` window with an estimated ~24,000-token budget (`chars/4` estimate) across chat and agent modes, preserving at least the last 4 messages and never splitting assistant tool-call / tool-result pairs.
+- **Route-Level Code Splitting (`React.lazy` + `Suspense`)**: Lazy-loaded `FilesView`, `RouterView`, `StatsMoreView`, and `About` out of the initial chat bundle so startup loads the chat view first.
+- **Expanded Unit Tests**: Added `tests/sseParser.test.ts` and `tests/historyBudget.test.ts`.
+
+## [1.0.3] - Stage 3: Signed Release APK Pipeline, Tests & Docs
+
 ### Added
 - **Signed Release APK Pipeline (CI)**: Replaced debug APK releases with a signed release workflow using `assembleRelease`, `zipalign`, `apksigner sign`, `apksigner verify --print-certs`, and `aapt2 dump badging` verification. Fails clearly if any signing secret is missing and never falls back to a debug APK.
 - **Tag-Driven Android Versioning**: Automatically sets `versionName` from the Git tag (stripping leading `v`) and `versionCode` from `GITHUB_RUN_NUMBER` in the CI-generated `android/app/build.gradle`.
