@@ -21,6 +21,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { AgentView } from './components/AgentView';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import {
@@ -93,7 +94,7 @@ import type {
   WorkspaceNode,
 } from './types';
 
-export default function App() {
+function AppContent() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [activeTab, setActiveTab] = useState<AppTab>('agent');
   // Stage 5: Keep-alive tabs — once visited, views stay mounted so tab switches never kill streams/agent loops
@@ -975,5 +976,13 @@ export default function App() {
         </Suspense>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppContent />
+    </AppErrorBoundary>
   );
 }
