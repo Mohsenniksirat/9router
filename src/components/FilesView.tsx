@@ -19,6 +19,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  Globe,
   History,
   Info,
   MoreVertical,
@@ -62,8 +63,10 @@ import {
   detectCodeLanguage,
   HighlightedCodeEditor,
 } from './CodeSyntaxHighlighter';
+import { findFolderIndexHtml, isHtmlFilePath } from '../lib/sitePreview';
 import { FilesConsoleSheet } from './FilesConsoleSheet';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { SitePreviewModal } from './SitePreviewModal';
 
 interface FilesViewProps {
   language: AppLanguage;
@@ -281,6 +284,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [clipboardMovePath, setClipboardMovePath] = useState<string | null>(null);
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [sitePreviewEntryPath, setSitePreviewEntryPath] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -328,6 +332,17 @@ export const FilesView: React.FC<FilesViewProps> = ({
     () => nodes.find((n) => n.path === selectedPath && n.kind === 'file') ?? null,
     [nodes, selectedPath]
   );
+
+  const currentDirIndexHtml = useMemo(
+    () => findFolderIndexHtml(nodes, currentDir),
+    [nodes, currentDir]
+  );
+
+  const openSitePreview = (entryPath: string) => {
+    setActionSheetNode(null);
+    setPreviewModalNode(null);
+    setSitePreviewEntryPath(entryPath);
+  };
 
   // Keep editor text synced if CLI console or Agent updates the open file while not dirty
   useEffect(() => {
@@ -1173,6 +1188,17 @@ export const FilesView: React.FC<FilesViewProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {currentDirIndexHtml && (
+                  <button
+                    type="button"
+                    onClick={() => openSitePreview(currentDirIndexHtml.path)}
+                    title={t.files.previewSite}
+                    className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold hover:opacity-90 whitespace-nowrap"
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.files.previewSite}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1369,18 +1395,44 @@ export const FilesView: React.FC<FilesViewProps> = ({
                     </div>
 
                     {!selectMode && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setActionSheetNode(node);
-                        }}
-                        aria-label={t.files.moreActions}
-                        title={t.files.moreActions}
-                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] shrink-0"
-                      >
-                        <MoreVertical className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {(() => {
+                          const previewTarget =
+                            node.kind === 'file'
+                              ? isHtmlFilePath(node.path)
+                                ? node.path
+                                : null
+                              : findFolderIndexHtml(nodes, node.path)?.path ?? null;
+                          if (!previewTarget) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openSitePreview(previewTarget);
+                              }}
+                              aria-label={t.files.previewSite}
+                              title={t.files.previewSite}
+                              className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-[11px] font-semibold hover:opacity-85 whitespace-nowrap"
+                            >
+                              <Globe className="w-3.5 h-3.5 shrink-0" />
+                              <span className="hidden sm:inline">{t.files.previewSite}</span>
+                            </button>
+                          );
+                        })()}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActionSheetNode(node);
+                          }}
+                          aria-label={t.files.moreActions}
+                          title={t.files.moreActions}
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] shrink-0"
+                        >
+                          <MoreVertical className="w-4 h-4" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 );
@@ -1492,6 +1544,22 @@ export const FilesView: React.FC<FilesViewProps> = ({
                       <span>{t.files.preview}</span>
                     </button>
                   </div>
+
+                  {isHtmlFilePath(selectedNode.path) && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (isDirty) {
+                          await handleSave();
+                        }
+                        openSitePreview(selectedNode.path);
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold whitespace-nowrap shrink-0 hover:opacity-90"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>{t.files.previewSite}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1623,6 +1691,16 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <div className="grid grid-cols-1 gap-1.5">
               {actionSheetNode.kind === 'file' ? (
                 <>
+                  {isHtmlFilePath(actionSheetNode.path) && (
+                    <button
+                      type="button"
+                      onClick={() => openSitePreview(actionSheetNode.path)}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] hover:opacity-90 flex items-center gap-3 text-sm font-semibold"
+                    >
+                      <Globe className="w-4 h-4" />
+                      <span>{t.files.previewSite}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openFileInEditor(actionSheetNode, 'edit')}
@@ -1657,17 +1735,33 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCurrentDir(actionSheetNode.path);
-                    setActionSheetNode(null);
-                  }}
-                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-tonal)] flex items-center gap-3 text-sm text-[var(--text-primary)]"
-                >
-                  <FolderOpen className="w-4 h-4 text-[var(--accent)]" />
-                  <span>{actionSheetNode.name}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCurrentDir(actionSheetNode.path);
+                      setActionSheetNode(null);
+                    }}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-tonal)] flex items-center gap-3 text-sm text-[var(--text-primary)]"
+                  >
+                    <FolderOpen className="w-4 h-4 text-[var(--accent)]" />
+                    <span>{actionSheetNode.name}</span>
+                  </button>
+                  {(() => {
+                    const folderIndex = findFolderIndexHtml(nodes, actionSheetNode.path);
+                    if (!folderIndex) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => openSitePreview(folderIndex.path)}
+                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] hover:opacity-90 flex items-center gap-3 text-sm font-semibold"
+                      >
+                        <Globe className="w-4 h-4" />
+                        <span>{t.files.previewSite}</span>
+                      </button>
+                    );
+                  })()}
+                </>
               )}
 
               <button
@@ -2053,6 +2147,16 @@ export const FilesView: React.FC<FilesViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                {isHtmlFilePath(previewModalNode.path) && (
+                  <button
+                    type="button"
+                    onClick={() => openSitePreview(previewModalNode.path)}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-semibold hover:opacity-85"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>{t.files.previewSite}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setPreviewModalNode(null)}
@@ -2073,6 +2177,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Full-Screen In-App Static Site Preview Modal */}
+      <SitePreviewModal
+        language={language}
+        entryPath={sitePreviewEntryPath}
+        onClose={() => setSitePreviewEntryPath(null)}
+        onStatusToast={flashStatus}
+      />
     </div>
   );
 };

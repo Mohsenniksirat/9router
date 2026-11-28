@@ -54,11 +54,13 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
-              urlPattern: ({ request }) =>
-                request.destination === 'script' ||
-                request.destination === 'style' ||
-                request.destination === 'image' ||
-                request.destination === 'font',
+              urlPattern: ({ request, url }) =>
+                !url.pathname.startsWith('/node_modules/') &&
+                !url.pathname.startsWith('/@') &&
+                (request.destination === 'script' ||
+                  request.destination === 'style' ||
+                  request.destination === 'image' ||
+                  request.destination === 'font'),
               handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'app-static-assets-cache',
@@ -102,7 +104,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),
@@ -126,9 +128,30 @@ export default defineConfig(() => {
       },
     ],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'react-markdown',
+        'remark-gfm',
+        'jszip',
+        '@capacitor/core',
+        '@capacitor/app',
+        '@capacitor/filesystem',
+        '@capacitor/share',
+        '@capawesome/capacitor-file-picker',
+        '@daniele-rolli/capacitor-scoped-storage',
+        'capacitor-secure-storage-plugin',
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

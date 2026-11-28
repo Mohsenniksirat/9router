@@ -44,6 +44,41 @@ export function initPwaServiceWorker(): void {
   }
   initialized = true;
 
+  // Avoid dev service worker caching stale Vite pre-bundled deps or firing HMR send-before-connect.
+  // If an earlier dev session registered a SW, unregister it, purge its caches, and reload once.
+  if (import.meta.env.DEV) {
+    (async () => {
+      try {
+        const registrations = await navigator.serviceWorker.getRegistrations();
+        let cleaned = false;
+        for (const reg of registrations) {
+          const ok = await reg.unregister();
+          if (ok) cleaned = true;
+        }
+        if ('caches' in window) {
+          const cacheKeys = await window.caches.keys();
+          for (const key of cacheKeys) {
+            if (
+              key.includes('app-static-assets') ||
+              key.includes('workbox') ||
+              key.includes('vite-pwa')
+            ) {
+              await window.caches.delete(key);
+              cleaned = true;
+            }
+          }
+        }
+        if (cleaned && !sessionStorage.getItem('9router_dev_sw_cleaned')) {
+          sessionStorage.setItem('9router_dev_sw_cleaned', '1');
+          window.location.reload();
+        }
+      } catch {
+        // Ignore SW cleanup errors in restricted environments
+      }
+    })();
+    return;
+  }
+
   try {
     updateSwFn = registerSW({
       immediate: true,

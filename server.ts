@@ -135,8 +135,9 @@ async function startServer() {
     });
 
     // Vite 8 injects /@vite/client even when hmr: false and attempts to open
-    // a WebSocket via transport.connect(). Strip that connect call so CSS
-    // helpers remain intact without triggering WebSocket errors.
+    // a WebSocket via transport.connect(). Strip that connect call and make
+    // disconnected send() a no-op so CSS helpers remain intact without
+    // triggering WebSocket or SendBeforeConnectError errors.
     app.get('/@vite/client', async (_req, res, next) => {
       try {
         const transformed = await vite.transformRequest('/@vite/client');
@@ -144,14 +145,48 @@ async function startServer() {
           next();
           return;
         }
-        const safeCode = transformed.code.replace(
-          'transport.connect(createHMRHandler(handleMessage));',
-          '/* HMR WebSocket disabled */'
-        );
+        const safeCode = transformed.code
+          .replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR WebSocket disabled */'
+          )
+          .replace(
+            'else throw new SendBeforeConnectError("send was called before connect");',
+            'else return;'
+          );
         res.type('application/javascript').send(safeCode);
       } catch (err) {
         next(err);
       }
+    });
+
+    // If a cached dev HTML page still references the dev PWA entry point,
+    // serve a harmless no-op module instead of calling import.meta.hot.send().
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res
+        .setHeader('Cache-Control', 'no-store')
+        .type('application/javascript')
+        .send('export function registerDevSW() {}\n');
+    });
+
+    // Self-unregister any previously installed dev/preview service worker and clear stale caches.
+    const cleanupSwScript = [
+      "self.addEventListener('install', () => self.skipWaiting());",
+      "self.addEventListener('activate', (event) => {",
+      '  event.waitUntil(',
+      '    caches.keys()',
+      '      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))',
+      '      .then(() => self.registration.unregister())',
+      '      .then(() => self.clients.claim())',
+      '  );',
+      '});',
+    ].join('\n');
+
+    app.get(['/dev-sw.js', '/sw.js'], (_req, res) => {
+      res
+        .setHeader('Cache-Control', 'no-store')
+        .type('application/javascript')
+        .send(cleanupSwScript);
     });
 
     app.use(vite.middlewares);

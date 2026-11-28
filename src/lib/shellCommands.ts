@@ -180,6 +180,8 @@ function getHelpText(): string {
     '  grep <text> [path]    Search text inside files',
     '  clear                 Clear console output',
     '  help                  Show this help message',
+    '',
+    'Note: This console manages workspace files only; it cannot run programs like Python or Node (Android limitation).',
   ].join('\n');
 }
 

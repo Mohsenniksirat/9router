@@ -735,6 +735,7 @@ export default function App() {
             <AgentView
               language={settings.language}
               rtkCompression={settings.rtkCompression}
+              changeApprovalMode={settings.changeApprovalMode}
               providers={providers}
               combos={combos}
               activeRoute={activeRoute}

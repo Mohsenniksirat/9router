@@ -4,6 +4,17 @@ All notable changes to **9Router Android** are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.7] - Draft (Stage 7: Auto-Accept Setting, In-App Static Site Preview & Automatic Releases)
+
+### Added
+- **Change Approval Setting (`src/lib/changeApproval.ts`, `StatsMoreView`, `AgentView`)**: Added persisted `changeApprovalMode` setting in Settings with `Ask every time` (default) and `Accept all` modes. In `Accept all` mode, Build mutations apply immediately without the approval dialog while still creating an Undo checkpoint for every file change (`commitPreparedMutation`). Plan mode stays strictly read-only in both modes, and `AgentView` shows a persistent `Auto-accept on` indicator chip in the header while enabled.
+- **In-App Static Site Preview (`src/lib/sitePreview.ts`, `SitePreviewModal`, `FilesView`)**: Added a `Preview site` action for `.html`/`.htm` files and folders containing `index.html` (including the current folder toolbar, list rows, action sheet, editor toolbar, and read-only preview modal). Loads relative assets (CSS, JS, SVG, JSON, nested CSS `url(...)`/`@import`, relative `fetch()`, and multi-page `.html` links) across `Documents/9Router`, Android SAF folders, and IndexedDB while strictly rejecting root-escape paths, with a full-screen toolbar (title, Reload, Open in browser / Share, Close on the Android Back LIFO stack) and a clear JS-execution notice.
+- **Automatic Signed Releases on Push (`.github/workflows/android-apk-release.yml`)**: Pushing to `main` automatically computes the next patch tag from the latest `vX.Y.Z` tag, builds and signs the release APK via the unchanged signing pipeline, extracts release notes from the top `CHANGELOG.md` section (falling back to commit subjects), creates the tag, and publishes the GitHub Release—with workflow concurrency, `HEAD`-already-tagged and tag-exists guards, and no `tags` trigger loop.
+- **Unit Tests**: Added `tests/changeApproval.test.ts` and `tests/sitePreview.test.ts`.
+
+### Changed
+- **Phone-Aware Agent Guidance & CLI Console Help (`AgentView`, `src/lib/shellCommands.ts`)**: Instructed the agent to direct users to the in-app `Preview site` feature in Files instead of desktop commands (`python3 -m http.server`, `npm run dev`, `localhost`), and added an honest Android limitation note to CLI Console `help`.
+
 ## [1.0.6] - Draft (Stage 6: New Chat Access, Composer Newline, Android Back Navigation, Structured Chat Rendering & Provider Form Fixes)
 
 ### Added

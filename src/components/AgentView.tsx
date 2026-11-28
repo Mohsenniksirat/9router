@@ -50,11 +50,13 @@ import {
   getWorkspaceNode,
   restoreCheckpoint,
 } from '../lib/workspaceDb';
+import { decideChangeApproval } from '../lib/changeApproval';
 import type {
   ActiveRouteSelection,
   AgentMode,
   AgentToolStep,
   AppLanguage,
+  ChangeApprovalMode,
   ChatAttachment,
   ChatMessage,
   ChatSession,
@@ -75,6 +77,7 @@ import { SearchableModelPickerList } from './SearchableModelPicker';
 interface AgentViewProps {
   language: AppLanguage;
   rtkCompression: boolean;
+  changeApprovalMode: ChangeApprovalMode;
   providers: ProviderConfig[];
   combos: ComboConfig[];
   activeRoute: ActiveRouteSelection;
@@ -151,6 +154,7 @@ const SLASH_COMMANDS = [
 export const AgentView: React.FC<AgentViewProps> = ({
   language,
   rtkCompression,
+  changeApprovalMode,
   providers,
   combos,
   activeRoute,
@@ -172,6 +176,8 @@ export const AgentView: React.FC<AgentViewProps> = ({
   onBusyChange,
 }) => {
   const t = getCopy(language);
+  const changeApprovalModeRef = useRef<ChangeApprovalMode>(changeApprovalMode);
+  changeApprovalModeRef.current = changeApprovalMode;
   const activeSession =
     sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
 
@@ -540,22 +546,31 @@ export const AgentView: React.FC<AgentViewProps> = ({
       language === 'fa'
         ? 'Respond in Persian (Farsi) unless the user writes in English or asks for code/English output.'
         : 'Respond in English unless the user writes in another language.';
+    const phonePreviewGuidance =
+      'You are running inside 9Router Android on the user\'s phone (not a desktop terminal). After creating or editing a static site (HTML/CSS/JS), tell the user to open it with the in-app "Preview site" button in the Files tab (on the .html file or its folder). NEVER instruct the user to run desktop commands like `python3 -m http.server`, `npm run dev`, `npx serve`, or visit `localhost:<port>` to view a site on the phone.';
 
     if (mode === 'off') {
-      return `You are 9Router Android, a concise, accurate AI assistant. ${langHint}`;
+      return `You are 9Router Android, a concise, accurate AI assistant. ${phonePreviewGuidance} ${langHint}`;
     }
 
     if (mode === 'plan') {
       return `You are 9Router Android Agent in PLAN MODE (inspired by OpenCode & Antigravity).
 You can inspect the user's phone workspace using read-only tools (list_files, read_file, search_files).
 Do NOT claim to modify files in Plan mode—instead inspect relevant files and present a crisp step-by-step plan.
+${phonePreviewGuidance}
 Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
     }
+
+    const approvalLine =
+      changeApprovalModeRef.current === 'accept-all'
+        ? 'The user has enabled Auto-accept in Settings: mutating tools apply immediately with an Undo checkpoint.'
+        : 'Every mutating tool shows a live Diff to the user for approval before writing.';
 
     return `You are 9Router Android Agent in BUILD MODE (inspired by OpenCode & Antigravity).
 You have full file workspace tools: list_files, read_file, search_files, write_file, patch_file, delete_file, create_folder.
 Always read existing files before patching or modifying them. Prefer patch_file for targeted edits and write_file for new files.
-Every mutating tool shows a live Diff to the user for approval before writing.
+${approvalLine}
+${phonePreviewGuidance}
 Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
   };
 
@@ -973,7 +988,13 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               content: result.output,
             });
           } else if (MUTATING_TOOLS.has(tc.name)) {
-            if (currentSession.agentMode !== 'build') {
+            const approvalDecision = decideChangeApproval({
+              agentMode: currentSession.agentMode,
+              approvalMode: changeApprovalModeRef.current,
+              mutationKind: tc.name,
+            });
+
+            if (approvalDecision === 'deny') {
               const denied = 'Mutation tools are disabled in Plan mode.';
               apiMessages.push({
                 role: 'tool',
@@ -1007,7 +1028,34 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               continue;
             }
 
-            // Mandatory human-in-the-loop gate for all write/patch/delete/folder operations
+            if (approvalDecision === 'apply') {
+              // Auto-accept mode: commit immediately while still creating an Undo checkpoint
+              const committed = await commitPreparedMutation(prepared);
+              await onRefreshWorkspace();
+              const appliedStep: AgentToolStep = {
+                id: stepId,
+                name: tc.name,
+                args: tc.args,
+                status: 'approved',
+                summary: prepared.summary,
+                diff: prepared.diff,
+                output: committed.output,
+                checkpointId: committed.checkpointId,
+              };
+              updateAssistantMessage((m) => ({
+                ...m,
+                toolSteps: [...(m.toolSteps ?? []), appliedStep],
+              }));
+              apiMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: committed.output,
+              });
+              continue;
+            }
+
+            // Ask-every-time human-in-the-loop gate for write/patch/delete/folder operations
             const awaitingStep: AgentToolStep = {
               id: stepId,
               name: tc.name,
@@ -1287,6 +1335,17 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                 </button>
               ))}
             </div>
+
+            {changeApprovalMode === 'accept-all' && (
+              <span
+                title={t.agent.autoAcceptOnHint}
+                aria-label={t.agent.autoAcceptOnHint}
+                className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 text-[11px] font-semibold whitespace-nowrap shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.agent.autoAcceptOnChip}</span>
+              </span>
+            )}
 
             {activeSession.agentMode !== 'off' && (
               <button

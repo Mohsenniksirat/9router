@@ -125,6 +125,7 @@ export function getDefaultSettings(): AppSettings {
     theme: 'dark',
     accentSeed: 'teal',
     rtkCompression: true,
+    changeApprovalMode: 'ask',
   };
 }
 

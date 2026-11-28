@@ -178,10 +178,13 @@ export interface UsageRecord {
   rtkSavedTokens: number;
 }
 
+export type ChangeApprovalMode = 'ask' | 'accept-all';
+
 export interface AppSettings {
   language: AppLanguage;
   theme: ThemeMode;
   accentSeed: AccentSeed;
   rtkCompression: boolean;
+  changeApprovalMode: ChangeApprovalMode;
   vaultPinHash?: string;
 }

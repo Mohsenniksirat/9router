@@ -75,6 +75,9 @@ export const TRANSLATIONS = {
       copied: 'کپی شد',
       fallbackAttemptsCount: 'مسیر بررسی‌شده',
       noModelsForTarget: 'هنوز مدلی برای این ارائه‌دهنده ثبت نشده است — در بخش روتر دکمه «کشف مدل‌ها» را بزنید.',
+      autoAcceptOnChip: 'تایید خودکار فعال',
+      autoAcceptOnHint: 'حالت تایید خودکار در تنظیمات روشن است — تغییرات ساخت بدون سوال اعمال می‌شوند (با ثبت نسخه پشتیبان Undo).',
+      autoAppliedLabel: 'اعمال خودکار (پشتیبان Undo ثبت شد)',
     },
     files: {
       title: 'فضای فایل گوشی',
@@ -170,6 +173,13 @@ export const TRANSLATIONS = {
       moreActions: 'عملیات بیشتر',
       wordsLabel: 'کلمه',
       rootBreadcrumb: 'ریشه',
+      previewSite: 'پیش‌نمایش سایت',
+      previewSiteReload: 'بارگذاری مجدد',
+      previewSiteOpenBrowser: 'باز کردن / اشتراک‌گذاری',
+      previewSiteJsNotice: 'جاوااسکریپت درون صفحات پیش‌نمایش اجرا می‌شود (فایل‌های محلی خود شما روی این گوشی).',
+      previewSiteLoading: 'در حال آماده‌سازی سایت و فایل‌های وابسته...',
+      previewSiteError: 'بارگذاری پیش‌نمایش سایت ناموفق بود.',
+      previewSiteBinaryNote: 'نکته: فایل‌های متنی (HTML، CSS، JS، SVG، JSON) مستقیماً بارگذاری می‌شوند؛ تصاویر باینری خارج از Documents/9Router ممکن است در پوشه SAF نمایش داده نشوند.',
     },
     router: {
       title: 'درگاه 9Router و کلیدها',
@@ -279,6 +289,11 @@ export const TRANSLATIONS = {
       vaultDismissWarnings: 'متوجه شدم',
       vaultUpdatedToast: 'تنظیمات امنیتی گاوصندوق با موفقیت به‌روزرسانی شد.',
       workspaceFolderTitle: 'پوشه ریشه فضای کاری',
+      changeApprovalTitle: 'تایید تغییرات فایل ایجنت',
+      changeApprovalAsk: 'هر بار بپرس',
+      changeApprovalAcceptAll: 'تایید خودکار همه',
+      changeApprovalDesc:
+        'در حالت «تایید خودکار همه»، تغییرات حالت ساخت بدون پنجره تایید اعمال می‌شوند اما برای هر تغییر همچنان نسخه پشتیبان (Undo) ساخته می‌شود. حالت برنامه‌ریزی همیشه فقط‌خواندنی می‌ماند.',
     },
     common: {
       offlineBanner: 'حالت آفلاین — برنامه کش شده و تغییرات فایل در صف همگام‌سازی ذخیره می‌شوند.',
@@ -384,6 +399,9 @@ export const TRANSLATIONS = {
       copied: 'Copied',
       fallbackAttemptsCount: 'attempts',
       noModelsForTarget: 'No models configured for this provider yet — tap Fetch Models in Router settings.',
+      autoAcceptOnChip: 'Auto-accept on',
+      autoAcceptOnHint: 'Auto-accept is enabled in Settings — Build changes apply immediately with Undo checkpoints.',
+      autoAppliedLabel: 'Auto-applied (Undo checkpoint saved)',
     },
     files: {
       title: 'Phone File Workspace',
@@ -479,6 +497,13 @@ export const TRANSLATIONS = {
       moreActions: 'More actions',
       wordsLabel: 'words',
       rootBreadcrumb: 'Root',
+      previewSite: 'Preview site',
+      previewSiteReload: 'Reload',
+      previewSiteOpenBrowser: 'Open in browser',
+      previewSiteJsNotice: 'JavaScript runs inside previewed pages (your own local files on this phone).',
+      previewSiteLoading: 'Preparing site and linked assets...',
+      previewSiteError: 'Could not load site preview.',
+      previewSiteBinaryNote: 'Note: text assets (HTML, CSS, JS, SVG, JSON) load directly; raw binary images inside SAF folders may not render in-app.',
     },
     router: {
       title: '9Router Gateway & Keys',
@@ -588,6 +613,11 @@ export const TRANSLATIONS = {
       vaultDismissWarnings: 'Dismiss',
       vaultUpdatedToast: 'Vault security updated successfully.',
       workspaceFolderTitle: 'Workspace Folder Root',
+      changeApprovalTitle: 'Change approval',
+      changeApprovalAsk: 'Ask every time',
+      changeApprovalAcceptAll: 'Accept all',
+      changeApprovalDesc:
+        'In Accept all mode, Build changes apply immediately without the approval dialog while still creating an Undo checkpoint for every change. Plan mode always stays read-only.',
     },
     common: {
       offlineBanner: 'Offline Mode — App is cached; file changes are queued for sync.',

@@ -329,6 +329,55 @@ export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
               />
             </label>
 
+            {/* Change Approval Setting (Ask every time vs Accept all) */}
+            <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                  <ShieldCheck className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span>{t.stats.changeApprovalTitle}</span>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label={t.stats.changeApprovalTitle}
+                  className="flex items-center p-1 rounded-xl bg-[var(--bg-surface-tonal)]"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={settings.changeApprovalMode === 'ask'}
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, changeApprovalMode: 'ask' })
+                    }
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                      settings.changeApprovalMode === 'ask'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {t.stats.changeApprovalAsk}
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={settings.changeApprovalMode === 'accept-all'}
+                    onClick={() =>
+                      onUpdateSettings({ ...settings, changeApprovalMode: 'accept-all' })
+                    }
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                      settings.changeApprovalMode === 'accept-all'
+                        ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold shadow-xs'
+                        : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {t.stats.changeApprovalAcceptAll}
+                  </button>
+                </div>
+              </div>
+              <p className="text-xs leading-5 text-[var(--text-secondary)]">
+                {t.stats.changeApprovalDesc}
+              </p>
+            </div>
+
             {/* Key Vault Security & Optional Master Password */}
             <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
               <div className="flex items-center justify-between gap-2">
