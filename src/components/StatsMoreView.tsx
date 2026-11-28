@@ -1,16 +1,8 @@
 import React, { useMemo } from 'react';
-import {
-  ExternalLink,
-  Github,
-  Globe,
-  Moon,
-  Send,
-  Sun,
-  Trash2,
-  UserCheck,
-} from 'lucide-react';
+import { Globe, Moon, Sun, Trash2 } from 'lucide-react';
 import { getCopy } from '../i18n';
 import type { AccentSeed, AppSettings, UsageRecord } from '../types';
+import { About } from './About';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface StatsMoreViewProps {
@@ -25,27 +17,6 @@ const ACCENT_SEEDS: Array<{ id: AccentSeed; color: string; fa: string; en: strin
   { id: 'indigo', color: '#4338ca', fa: 'نیلی', en: 'Indigo' },
   { id: 'terracotta', color: '#b45309', fa: 'سفالی', en: 'Amber' },
   { id: 'slate', color: '#334155', fa: 'سربی', en: 'Slate' },
-];
-
-const ECOSYSTEM_REPOS = [
-  {
-    name: 'mohsen-niksirat/9router',
-    url: 'https://github.com/mohsen-niksirat/9router',
-    descFa: 'هسته روتینگ هوشمند چند-ارائه‌دهنده',
-    descEn: 'Core multi-provider AI smart router',
-  },
-  {
-    name: 'mohsen-niksirat/9router-cf-bot',
-    url: 'https://github.com/mohsen-niksirat/9router-cf-bot',
-    descFa: 'نسخه سرورلس روی Cloudflare Workers',
-    descEn: 'Serverless Cloudflare Workers gateway',
-  },
-  {
-    name: 'mohsen-niksirat/9router_TG_Bot',
-    url: 'https://github.com/mohsen-niksirat/9router_TG_Bot',
-    descFa: 'ربات و مینی‌اپ تلگرام 9router',
-    descEn: 'Telegram Bot & Mini App edition',
-  },
 ];
 
 export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
@@ -263,94 +234,8 @@ export const StatsMoreView: React.FC<StatsMoreViewProps> = ({
           </section>
 
           {/* ABOUT & CREATOR SECTION (Mohsen Niksirat, GitHub & Telegram) */}
-          <section className="lg:col-span-6 rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 sm:p-6 flex flex-col justify-between gap-5">
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
-                  <UserCheck className="w-6 h-6" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-[var(--text-primary)]">
-                    {t.stats.aboutTitle}
-                  </h3>
-                  <div className="text-xs text-[var(--text-muted)]">
-                    {t.stats.creatorName} · {t.stats.creatorRole}
-                  </div>
-                </div>
-              </div>
-
-              <p className="text-sm leading-7 text-[var(--text-secondary)]">
-                {t.stats.aboutBody}
-              </p>
-
-              {/* Direct Creator Links: GitHub & Telegram */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <a
-                  href="https://github.com/mohsen-niksirat"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] hover:border-[var(--accent)] transition-colors group"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Github className="w-5 h-5 text-[var(--text-primary)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[var(--text-primary)]">
-                        {t.stats.githubLabel}
-                      </div>
-                      <div className="text-[11px] font-mono text-[var(--text-muted)] truncate" dir="ltr">
-                        {t.stats.githubHandle}
-                      </div>
-                    </div>
-                  </div>
-                  <ExternalLink className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent)] shrink-0" />
-                </a>
-
-                <a
-                  href="https://t.me/MyLeitner"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] hover:border-[var(--accent)] transition-colors group"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Send className="w-5 h-5 text-[var(--accent)] shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[var(--text-primary)]">
-                        {t.stats.telegramLabel}
-                      </div>
-                      <div className="text-[11px] font-mono text-[var(--text-muted)] truncate" dir="ltr">
-                        {t.stats.telegramHandle}
-                      </div>
-                    </div>
-                  </div>
-                  <ExternalLink className="w-4 h-4 text-[var(--text-muted)] group-hover:text-[var(--accent)] shrink-0" />
-                </a>
-              </div>
-            </div>
-
-            {/* Ecosystem Repositories */}
-            <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2">
-              <div className="text-xs font-semibold text-[var(--text-muted)]">
-                {t.stats.relatedProjects}
-              </div>
-              <div className="divide-y divide-[var(--border-hairline)]">
-                {ECOSYSTEM_REPOS.map((repo) => (
-                  <a
-                    key={repo.name}
-                    href={repo.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="py-2 flex items-center justify-between gap-3 text-xs hover:text-[var(--accent)] transition-colors"
-                  >
-                    <span className="font-mono font-medium text-[var(--text-primary)]" dir="ltr">
-                      {repo.name}
-                    </span>
-                    <span className="text-[var(--text-muted)] truncate">
-                      {settings.language === 'fa' ? repo.descFa : repo.descEn}
-                    </span>
-                  </a>
-                ))}
-              </div>
-            </div>
+          <section className="lg:col-span-6">
+            <About language={settings.language} variant="section" />
           </section>
         </div>
 

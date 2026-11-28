@@ -4,6 +4,8 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
+  CornerDownLeft,
   FileCode2,
   FolderTree,
   History,
@@ -13,8 +15,10 @@ import {
   Mic,
   MicOff,
   Paperclip,
+  Play,
   Plus,
   RotateCcw,
+  Search,
   ShieldCheck,
   Square,
   Terminal,
@@ -88,7 +92,36 @@ interface PendingApprovalState {
   stepId: string;
   toolCall: ServerToolCall;
   prepared: PreparedMutation;
-  resolve: (decision: 'approve' | 'approve_all' | 'reject') => void;
+  resolve: (decision: 'approve' | 'reject') => void;
+}
+
+interface PromptHistoryItem {
+  id: string;
+  text: string;
+  timestamp: number;
+  mode: AgentMode;
+  mentionedFiles?: string[];
+}
+
+const PROMPT_HISTORY_KEY = '9router_prompt_history_v1';
+
+function loadPromptHistory(): PromptHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(PROMPT_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as PromptHistoryItem[];
+    return Array.isArray(parsed) ? parsed.slice(0, 40) : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePromptHistory(items: PromptHistoryItem[]): void {
+  try {
+    localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(items.slice(0, 40)));
+  } catch {
+    // Ignore storage quota issues
+  }
 }
 
 const SLASH_COMMANDS = [
@@ -134,17 +167,83 @@ export const AgentView: React.FC<AgentViewProps> = ({
   const [showRouteSheet, setShowRouteSheet] = useState(false);
   const [showSessionsSheet, setShowSessionsSheet] = useState(false);
   const [showCheckpointsSheet, setShowCheckpointsSheet] = useState(false);
+  const [showHistorySheet, setShowHistorySheet] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [promptHistory, setPromptHistory] = useState<PromptHistoryItem[]>(() => loadPromptHistory());
   const [pendingApproval, setPendingApproval] = useState<PendingApprovalState | null>(null);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<string | null>(null);
+
+  const recordPromptHistory = (
+    promptText: string,
+    mode: AgentMode,
+    mentionedFiles?: string[]
+  ) => {
+    const clean = promptText.trim();
+    if (!clean) return;
+    setPromptHistory((prev) => {
+      const filtered = prev.filter((item) => item.text !== clean);
+      const next: PromptHistoryItem[] = [
+        {
+          id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          text: clean,
+          timestamp: Date.now(),
+          mode,
+          mentionedFiles: mentionedFiles && mentionedFiles.length > 0 ? mentionedFiles : undefined,
+        },
+        ...filtered,
+      ].slice(0, 40);
+      savePromptHistory(next);
+      return next;
+    });
+  };
+
+  const deleteHistoryItem = (id: string) => {
+    setPromptHistory((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      savePromptHistory(next);
+      return next;
+    });
+  };
+
+  const clearAllHistory = () => {
+    setPromptHistory([]);
+    savePromptHistory([]);
+  };
+
+  const filteredPromptHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return promptHistory;
+    return promptHistory.filter(
+      (item) =>
+        item.text.toLowerCase().includes(q) ||
+        item.mode.toLowerCase().includes(q) ||
+        (item.mentionedFiles ?? []).some((f) => f.toLowerCase().includes(q))
+    );
+  }, [promptHistory, historySearch]);
 
   const abortRef = useRef(false);
   const sessionRef = useRef(activeSession);
   sessionRef.current = activeSession;
   const providersRef = useRef(providers);
   providersRef.current = providers;
-  const autoApproveRef = useRef(activeSession.autoApproveBuild);
-  autoApproveRef.current = activeSession.autoApproveBuild;
+
+  // Bridge helper: request mandatory human confirmation before any local workspace mutation
+  const requestMandatoryFileConfirmation = (
+    messageId: string,
+    stepId: string,
+    toolCall: ServerToolCall,
+    prepared: PreparedMutation
+  ): Promise<'approve' | 'reject'> =>
+    new Promise((resolve) => {
+      setPendingApproval({
+        messageId,
+        stepId,
+        toolCall,
+        prepared,
+        resolve,
+      });
+    });
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -441,6 +540,10 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
       )
     );
 
+    if (text) {
+      recordPromptHistory(text, activeSession.agentMode, mentionedPaths);
+    }
+
     let enrichedUserText = text;
     if (mentionedPaths.length > 0) {
       const loadedSnippets: string[] = [];
@@ -716,11 +819,12 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               continue;
             }
 
+            // Mandatory human-in-the-loop gate for all write/patch/delete/folder operations
             const awaitingStep: AgentToolStep = {
               id: stepId,
               name: tc.name,
               args: tc.args,
-              status: autoApproveRef.current ? 'running' : 'awaiting_approval',
+              status: 'awaiting_approval',
               summary: prepared.summary,
               diff: prepared.diff,
             };
@@ -729,40 +833,29 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               toolSteps: [...(m.toolSteps ?? []), awaitingStep],
             }));
 
-            let decision: 'approve' | 'approve_all' | 'reject' = 'approve';
-            if (!autoApproveRef.current) {
-              decision = await new Promise<'approve' | 'approve_all' | 'reject'>(
-                (resolve) => {
-                  setPendingApproval({
-                    messageId: assistantMsgId,
-                    stepId,
-                    toolCall: tc,
-                    prepared,
-                    resolve,
-                  });
-                }
-              );
-              setPendingApproval(null);
-            }
-
-            if (decision === 'approve_all') {
-              autoApproveRef.current = true;
-              currentSession = { ...currentSession, autoApproveBuild: true };
-              onUpdateSession(currentSession);
-            }
+            const decision = await requestMandatoryFileConfirmation(
+              assistantMsgId,
+              stepId,
+              tc,
+              prepared
+            );
+            setPendingApproval(null);
 
             if (decision === 'reject') {
               updateAssistantMessage((m) => ({
                 ...m,
                 toolSteps: (m.toolSteps ?? []).map((s) =>
-                  s.id === stepId ? { ...s, status: 'rejected', output: 'Rejected by user.' } : s
+                  s.id === stepId
+                    ? { ...s, status: 'rejected', output: 'Rejected by user.' }
+                    : s
                 ),
               }));
               apiMessages.push({
                 role: 'tool',
                 toolCallId: tc.id,
                 toolName: tc.name,
-                content: 'User rejected this file modification. Do not retry the exact same change without asking.',
+                content:
+                  'User rejected this file operation. Do not repeat the same write/delete without asking.',
               });
             } else {
               const committed = await commitPreparedMutation(prepared);
@@ -983,26 +1076,30 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
               ))}
             </div>
 
-            {activeSession.agentMode === 'build' && (
+            {activeSession.agentMode !== 'off' && (
               <button
                 type="button"
-                onClick={() =>
-                  onUpdateSession({
-                    ...activeSession,
-                    autoApproveBuild: !activeSession.autoApproveBuild,
-                  })
-                }
-                title={t.agent.autoApprove}
-                className={`hidden sm:inline-flex items-center gap-1.5 min-h-[38px] px-2.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${
-                  activeSession.autoApproveBuild
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                    : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                }`}
+                onClick={onNavigateFiles}
+                className="hidden sm:inline-flex items-center gap-1.5 min-h-[38px] px-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap transition-colors tabular-nums"
               >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{t.agent.autoApproveShort}</span>
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span>
+                  {workspaceFiles.length} {t.nav.files}
+                </span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowHistorySheet(true)}
+              aria-label={t.agent.promptHistory}
+              title={t.agent.promptHistory}
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)] whitespace-nowrap transition-colors tabular-nums"
+            >
+              <Clock className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span className="hidden md:inline">{t.agent.promptHistory}</span>
+              <span>{promptHistory.length}</span>
+            </button>
 
             <button
               type="button"
@@ -1206,17 +1303,18 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => pendingApproval.resolve('approve_all')}
-                                        className="min-h-[40px] px-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)] text-xs font-medium text-[var(--accent)]"
-                                      >
-                                        {t.agent.approveAllSession}
-                                      </button>
-                                      <button
-                                        type="button"
                                         onClick={() => pendingApproval.resolve('approve')}
-                                        className="min-h-[40px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold"
+                                        className={`min-h-[40px] px-4 rounded-xl text-xs font-semibold ${
+                                          pendingApproval.prepared.action === 'delete'
+                                            ? 'bg-red-600 text-white hover:bg-red-700'
+                                            : 'bg-[var(--accent)] text-[var(--accent-on)]'
+                                        }`}
                                       >
-                                        {t.agent.approveChange}
+                                        {pendingApproval.prepared.action === 'delete'
+                                          ? language === 'fa'
+                                            ? 'تایید حذف فایل'
+                                            : 'Confirm Delete'
+                                          : t.agent.approveChange}
                                       </button>
                                     </div>
                                   </div>
@@ -1428,6 +1526,15 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                     }`}
                   >
                     {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowHistorySheet(true)}
+                    aria-label={t.agent.promptHistory}
+                    title={t.agent.promptHistory}
+                    className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)] transition-colors"
+                  >
+                    <Clock className="w-5 h-5" />
                   </button>
                 </div>
 
@@ -1742,6 +1849,227 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Searchable Prompt & File Query History Sheet */}
+      {showHistorySheet && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-3 sm:p-4">
+          <div className="w-full max-w-lg max-h-[82vh] flex flex-col rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Clock className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                <h3 className="text-base font-semibold text-[var(--text-primary)] truncate">
+                  {t.agent.promptHistory}
+                </h3>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                  ({promptHistory.length})
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {promptHistory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={clearAllHistory}
+                    className="min-h-[36px] px-2.5 rounded-xl text-xs font-medium text-red-500 hover:bg-red-500/10 transition-colors"
+                  >
+                    {t.agent.clearHistory}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowHistorySheet(false)}
+                  aria-label={t.common.close}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="px-5 pt-3 pb-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+              <div className="relative">
+                <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
+                <input
+                  type="search"
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  placeholder={t.agent.searchHistoryPlaceholder}
+                  aria-label={t.agent.searchHistoryPlaceholder}
+                  className="w-full min-h-[42px] ps-9 pe-9 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                {historySearch && (
+                  <button
+                    type="button"
+                    onClick={() => setHistorySearch('')}
+                    aria-label={t.common.close}
+                    className="absolute top-1/2 -translate-y-1/2 end-1.5 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {filteredPromptHistory.length === 0 ? (
+                <p className="py-8 text-center text-sm text-[var(--text-muted)]">
+                  {t.agent.noHistory}
+                </p>
+              ) : (
+                filteredPromptHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3.5 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5"
+                  >
+                    <p className="text-sm leading-6 text-[var(--text-primary)] whitespace-pre-wrap break-words line-clamp-3">
+                      {item.text}
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                      <span>
+                        {item.mode === 'plan'
+                          ? t.agent.modePlan
+                          : item.mode === 'build'
+                            ? t.agent.modeBuild
+                            : t.agent.modeOff}
+                      </span>
+                      <span>·</span>
+                      <span>{new Date(item.timestamp).toLocaleString()}</span>
+                      {item.mentionedFiles && item.mentionedFiles.length > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono text-[var(--accent)]" dir="ltr">
+                            {item.mentionedFiles.join(', ')}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-hairline)]">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInput(item.text);
+                            setShowHistorySheet(false);
+                          }}
+                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] transition-colors"
+                        >
+                          <CornerDownLeft className="w-3.5 h-3.5 text-[var(--accent)]" />
+                          <span>{t.agent.reusePrompt}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setShowHistorySheet(false);
+                            handleSend(item.text);
+                          }}
+                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] disabled:opacity-40 text-xs font-semibold hover:opacity-90 transition-opacity"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>{t.agent.sendAgain}</span>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => deleteHistoryItem(item.id)}
+                        aria-label={t.files.delete}
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500 transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mandatory File Operation Confirmation Dialog (OpenCode / Antigravity Gate) */}
+      {pendingApproval && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t.agent.awaitingApproval}
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-3 sm:p-4"
+        >
+          <div className="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 text-xs font-medium text-[var(--accent)]">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>{t.agent.awaitingApproval}</span>
+                </div>
+                <h3
+                  className="text-sm sm:text-base font-mono font-semibold text-[var(--text-primary)] truncate"
+                  dir="ltr"
+                >
+                  {pendingApproval.toolCall.name} · {pendingApproval.prepared.path}
+                </h3>
+                {pendingApproval.prepared.summary && (
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    {pendingApproval.prepared.summary}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => pendingApproval.resolve('reject')}
+                aria-label={t.agent.rejectChange}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto flex-1">
+              {pendingApproval.prepared.diff ? (
+                <DiffViewer
+                  diff={pendingApproval.prepared.diff}
+                  maxHeightClass="max-h-[48vh]"
+                />
+              ) : (
+                <div
+                  dir="ltr"
+                  className="p-4 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-xs text-[var(--text-primary)]"
+                >
+                  {pendingApproval.prepared.action === 'folder'
+                    ? `mkdir -p ${pendingApproval.prepared.path}`
+                    : pendingApproval.prepared.path}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-4 border-t border-[var(--border-hairline)] bg-[var(--bg-surface-tonal)] flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => pendingApproval.resolve('reject')}
+                className="min-h-[44px] px-4 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-sm font-medium text-[var(--text-primary)] hover:text-red-500 transition-colors"
+              >
+                {t.agent.rejectChange}
+              </button>
+              <button
+                type="button"
+                onClick={() => pendingApproval.resolve('approve')}
+                className={`min-h-[44px] px-5 rounded-xl text-sm font-semibold transition-opacity hover:opacity-90 ${
+                  pendingApproval.prepared.action === 'delete'
+                    ? 'bg-red-600 text-white'
+                    : 'bg-[var(--accent)] text-[var(--accent-on)]'
+                }`}
+              >
+                {pendingApproval.prepared.action === 'delete'
+                  ? language === 'fa'
+                    ? 'تایید حذف فایل'
+                    : 'Confirm Delete'
+                  : t.agent.approveChange}
+              </button>
+            </div>
           </div>
         </div>
       )}

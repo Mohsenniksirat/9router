@@ -45,6 +45,73 @@ interface FilesViewProps {
   onSendFileToAgent: (path: string) => void;
 }
 
+type FileTypeFilter = 'all' | 'markdown' | 'code' | 'json' | 'text' | 'folders';
+
+const CODE_EXTENSIONS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'py',
+  'html',
+  'css',
+  'scss',
+  'sh',
+  'bash',
+  'kt',
+  'java',
+  'go',
+  'rs',
+  'yaml',
+  'yml',
+  'xml',
+  'sql',
+  'toml',
+]);
+
+function getFileExtension(path: string): string {
+  const name = path.split('/').pop() || '';
+  const idx = name.lastIndexOf('.');
+  return idx > 0 ? name.slice(idx + 1).toLowerCase() : '';
+}
+
+function matchesFileType(node: WorkspaceNode, filter: FileTypeFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'folders') return node.kind === 'folder';
+  if (node.kind !== 'file') return false;
+
+  const ext = getFileExtension(node.path);
+  const mime = (node.mimeType || '').toLowerCase();
+
+  if (filter === 'markdown') {
+    return ext === 'md' || ext === 'mdx' || mime.includes('markdown');
+  }
+  if (filter === 'json') {
+    return ext === 'json' || mime.includes('json');
+  }
+  if (filter === 'code') {
+    return (
+      CODE_EXTENSIONS.has(ext) ||
+      mime.includes('javascript') ||
+      mime.includes('typescript') ||
+      mime.includes('python') ||
+      mime.includes('html') ||
+      mime.includes('css')
+    );
+  }
+  if (filter === 'text') {
+    return (
+      ext === 'txt' ||
+      ext === 'log' ||
+      ext === 'csv' ||
+      (mime === 'text/plain' && !CODE_EXTENSIONS.has(ext) && ext !== 'md' && ext !== 'json')
+    );
+  }
+  return true;
+}
+
 export const FilesView: React.FC<FilesViewProps> = ({
   language,
   nodes,
@@ -54,6 +121,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
 }) => {
   const t = getCopy(language);
   const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<FileTypeFilter>('all');
   const [selectedPath, setSelectedPath] = useState<string | null>(
     nodes.find((n) => n.kind === 'file')?.path ?? null
   );
@@ -85,13 +153,29 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   const filteredNodes = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter(
-      (n) =>
+    return nodes.filter((n) => {
+      if (!matchesFileType(n, typeFilter)) return false;
+      if (!q) return true;
+      const ext = getFileExtension(n.path);
+      return (
+        n.name.toLowerCase().includes(q) ||
         n.path.toLowerCase().includes(q) ||
+        (n.mimeType || '').toLowerCase().includes(q) ||
+        ext.includes(q) ||
+        n.kind.toLowerCase().includes(q) ||
         (n.kind === 'file' && n.content.toLowerCase().includes(q))
-    );
-  }, [nodes, search]);
+      );
+    });
+  }, [nodes, search, typeFilter]);
+
+  const filterTabs: Array<{ id: FileTypeFilter; label: string }> = [
+    { id: 'all', label: t.files.typeAll },
+    { id: 'markdown', label: t.files.typeMarkdown },
+    { id: 'code', label: t.files.typeCode },
+    { id: 'json', label: t.files.typeJson },
+    { id: 'text', label: t.files.typeText },
+    { id: 'folders', label: t.files.typeFolders },
+  ];
 
   const selectFile = (node: WorkspaceNode) => {
     if (node.kind !== 'file') return;
@@ -335,13 +419,63 @@ export const FilesView: React.FC<FilesViewProps> = ({
             <div className="relative">
               <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
               <input
-                type="text"
+                type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t.files.searchPlaceholder}
-                className="w-full min-h-[42px] ps-9 pe-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                aria-label={t.files.searchPlaceholder}
+                className="w-full min-h-[42px] ps-9 pe-9 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  aria-label={t.common.close}
+                  className="absolute top-1/2 -translate-y-1/2 end-1.5 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
+
+            {/* Content-Type Filter Bar */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {filterTabs.map((tab) => {
+                const active = typeFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setTypeFilter(tab.id)}
+                    className={`min-h-[34px] px-2.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                      active
+                        ? 'bg-[var(--accent)] text-[var(--accent-on)]'
+                        : 'bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {(search.trim() !== '' || typeFilter !== 'all') && (
+              <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] tabular-nums px-0.5">
+                <span>
+                  {filteredNodes.length} / {nodes.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setTypeFilter('all');
+                  }}
+                  className="text-[var(--accent)] hover:underline font-medium"
+                >
+                  {t.files.typeAll}
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -371,8 +505,26 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
           <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
             {filteredNodes.length === 0 ? (
-              <div className="p-6 text-center text-sm text-[var(--text-muted)]">
-                {t.files.emptyWorkspace}
+              <div className="p-6 text-center space-y-2">
+                <p className="text-sm text-[var(--text-muted)]">
+                  {search.trim() !== '' || typeFilter !== 'all'
+                    ? language === 'fa'
+                      ? 'فایلی مطابق فیلتر یا جستجوی شما یافت نشد.'
+                      : 'No files match your search or content-type filter.'
+                    : t.files.emptyWorkspace}
+                </p>
+                {(search.trim() !== '' || typeFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      setTypeFilter('all');
+                    }}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)]"
+                  >
+                    {t.files.typeAll}
+                  </button>
+                )}
               </div>
             ) : (
               filteredNodes.map((node) => {
@@ -407,6 +559,12 @@ export const FilesView: React.FC<FilesViewProps> = ({
                               {node.size < 1024
                                 ? `${node.size} B`
                                 : `${(node.size / 1024).toFixed(1)} KB`}
+                              {node.mimeType && (
+                                <>
+                                  {' · '}
+                                  <span dir="ltr">{node.mimeType.split('/')[1] || node.mimeType}</span>
+                                </>
+                              )}
                             </>
                           )}
                           {node.modifiedByAgent && ` · ${t.files.agentEdited}`}

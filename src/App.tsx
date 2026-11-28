@@ -8,11 +8,13 @@ import {
   BarChart3,
   FolderCode,
   Globe,
+  Info,
   Moon,
   Network,
   Sun,
   Terminal,
 } from 'lucide-react';
+import { About } from './components/About';
 import { AgentView } from './components/AgentView';
 import { FilesView } from './components/FilesView';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -70,6 +72,7 @@ export default function App() {
   const [workspaceNodes, setWorkspaceNodes] = useState<WorkspaceNode[]>([]);
   const [checkpoints, setCheckpoints] = useState<FileCheckpoint[]>([]);
   const [draftInjection, setDraftInjection] = useState<string | null>(null);
+  const [showAboutModal, setShowAboutModal] = useState(false);
 
   const t = getCopy(settings.language);
 
@@ -215,6 +218,14 @@ export default function App() {
 
         <div className="space-y-2.5 pt-4 border-t border-[var(--border-hairline)]">
           <PWAInstallButton language={settings.language} />
+          <button
+            type="button"
+            onClick={() => setShowAboutModal(true)}
+            className="w-full min-h-[42px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)] flex items-center justify-center gap-2 transition-colors"
+          >
+            <Info className="w-4 h-4 text-[var(--accent)]" />
+            <span>{t.stats.aboutTitle}</span>
+          </button>
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
@@ -264,8 +275,16 @@ export default function App() {
           </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           <PWAInstallButton language={settings.language} compact />
+          <button
+            type="button"
+            onClick={() => setShowAboutModal(true)}
+            aria-label={t.stats.aboutTitle}
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--accent)]"
+          >
+            <Info className="w-4 h-4" />
+          </button>
           <button
             type="button"
             onClick={() =>
@@ -388,6 +407,14 @@ export default function App() {
       </nav>
 
       <OfflineIndicator language={settings.language} />
+
+      {showAboutModal && (
+        <About
+          language={settings.language}
+          variant="modal"
+          onClose={() => setShowAboutModal(false)}
+        />
+      )}
     </div>
   );
 }
