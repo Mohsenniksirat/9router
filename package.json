@@ -17,6 +17,7 @@
     "@capacitor/cli": "^7",
     "@capacitor/core": "^7",
     "@capacitor/filesystem": "^7",
+    "@capacitor/share": "^7",
     "@capawesome/capacitor-file-picker": "^7",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
