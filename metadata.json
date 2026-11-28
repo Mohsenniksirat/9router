@@ -1,0 +1,6 @@
+{
+  "name": "9Router Android",
+  "description": "Multi-provider AI router, custom provider gateway, and Antigravity/OpenCode-inspired mobile file agent PWA.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1210 @@
+import React, { useState } from 'react';
+import {
+  Activity,
+  Check,
+  Cloud,
+  KeyRound,
+  Layers,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { getCopy } from '../i18n';
+import { decryptSecret, encryptSecret, maskApiKey } from '../lib/cryptoVault';
+import { PROVIDER_PRESETS } from '../lib/storage';
+import type {
+  ActiveRouteSelection,
+  AppLanguage,
+  ComboConfig,
+  ComboTier,
+  ProviderConfig,
+  ProviderKeyEntry,
+} from '../types';
+
+interface RouterViewProps {
+  language: AppLanguage;
+  providers: ProviderConfig[];
+  combos: ComboConfig[];
+  activeRoute: ActiveRouteSelection;
+  onUpdateProviders: (next: ProviderConfig[]) => void;
+  onUpdateCombos: (next: ComboConfig[]) => void;
+  onSelectActiveRoute: (route: ActiveRouteSelection) => void;
+}
+
+export const RouterView: React.FC<RouterViewProps> = ({
+  language,
+  providers,
+  combos,
+  activeRoute,
+  onUpdateProviders,
+  onUpdateCombos,
+  onSelectActiveRoute,
+}) => {
+  const t = getCopy(language);
+  const [subTab, setSubTab] = useState<'providers' | 'combos' | 'gateway'>('providers');
+
+  // Add Custom Provider modal state
+  const [showAddProvider, setShowAddProvider] = useState(false);
+  const [provName, setProvName] = useState('');
+  const [provBaseUrl, setProvBaseUrl] = useState('');
+  const [provModels, setProvModels] = useState('');
+  const [provHeaders, setProvHeaders] = useState('');
+  const [provInitialKey, setProvInitialKey] = useState('');
+  const [provKind, setProvKind] = useState<ProviderConfig['kind']>('custom');
+
+  // Inline Add Key inputs keyed by providerId
+  const [newKeyInput, setNewKeyInput] = useState<Record<string, { label: string; key: string }>>({});
+  const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
+  const [discoveringProvId, setDiscoveringProvId] = useState<string | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+
+  // Cloudflare Worker / Personal 9Router quick connect form
+  const [gwName, setGwName] = useState('My 9Router Cloudflare Worker');
+  const [gwUrl, setGwUrl] = useState('');
+  const [gwToken, setGwToken] = useState('');
+  const [gwBusy, setGwBusy] = useState(false);
+
+  // Combo creator modal
+  const [showAddCombo, setShowAddCombo] = useState(false);
+  const [comboName, setComboName] = useState('');
+  const [comboDesc, setComboDesc] = useState('');
+  const [comboStrategy, setComboStrategy] = useState<ComboConfig['strategy']>('fallback-chain');
+  const [comboTiers, setComboTiers] = useState<ComboTier[]>([
+    {
+      id: `tier_${Date.now()}`,
+      providerId: 'builtin-gemini',
+      model: 'gemini-4-hydrogen',
+      tierLabel: 'Tier 1',
+    },
+  ]);
+
+  const notify = (msg: string) => {
+    setFeedbackMsg(msg);
+    setTimeout(() => setFeedbackMsg(null), 3500);
+  };
+
+  const applyPreset = (preset: (typeof PROVIDER_PRESETS)[number]) => {
+    setProvName(preset.name);
+    setProvBaseUrl(preset.baseUrl);
+    setProvModels(preset.models.join(', '));
+    setProvKind(preset.kind);
+    setProvHeaders('');
+    setProvInitialKey('');
+    setShowAddProvider(true);
+  };
+
+  const handleSaveCustomProvider = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!provName.trim() || !provBaseUrl.trim()) return;
+
+    let parsedHeaders: Record<string, string> | undefined;
+    if (provHeaders.trim()) {
+      try {
+        const obj = JSON.parse(provHeaders);
+        if (obj && typeof obj === 'object') parsedHeaders = obj;
+      } catch {
+        notify(language === 'fa' ? 'فرمت JSON هدرها معتبر نیست' : 'Invalid JSON in custom headers');
+        return;
+      }
+    }
+
+    const models = provModels
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const finalModels = models.length ? models : ['auto'];
+
+    const keys: ProviderKeyEntry[] = [];
+    if (provInitialKey.trim()) {
+      keys.push({
+        id: `key_${Date.now()}`,
+        label: language === 'fa' ? 'کلید اصلی' : 'Primary Key',
+        maskedPreview: maskApiKey(provInitialKey),
+        encryptedKey: await encryptSecret(provInitialKey.trim()),
+        enabled: true,
+        healthStatus: 'untested',
+        usageCount: 0,
+      });
+    }
+
+    const created: ProviderConfig = {
+      id: `prov_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: provName.trim(),
+      kind: provKind,
+      baseUrl: provBaseUrl.trim().replace(/\/+$/, ''),
+      models: finalModels,
+      defaultModel: finalModels[0],
+      keyStrategy: 'round-robin',
+      roundRobinIndex: 0,
+      customHeaders: parsedHeaders,
+      keys,
+      enabled: true,
+    };
+
+    onUpdateProviders([...providers, created]);
+    setShowAddProvider(false);
+    setProvName('');
+    setProvBaseUrl('');
+    setProvModels('');
+    setProvHeaders('');
+    setProvInitialKey('');
+    notify(language === 'fa' ? `ارائه‌دهنده ${created.name} اضافه شد` : `Added ${created.name}`);
+  };
+
+  const handleAddKeyToProvider = async (providerId: string) => {
+    const draft = newKeyInput[providerId];
+    if (!draft || !draft.key.trim()) return;
+    const encryptedKey = await encryptSecret(draft.key.trim());
+    const entry: ProviderKeyEntry = {
+      id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      label: draft.label.trim() || `Key #${Date.now().toString().slice(-3)}`,
+      maskedPreview: maskApiKey(draft.key),
+      encryptedKey,
+      enabled: true,
+      healthStatus: 'untested',
+      usageCount: 0,
+    };
+    onUpdateProviders(
+      providers.map((p) => (p.id === providerId ? { ...p, keys: [...p.keys, entry] } : p))
+    );
+    setNewKeyInput((prev) => ({ ...prev, [providerId]: { label: '', key: '' } }));
+  };
+
+  const handleRemoveKey = (providerId: string, keyId: string) => {
+    onUpdateProviders(
+      providers.map((p) =>
+        p.id === providerId
+          ? { ...p, keys: p.keys.filter((k) => k.id !== keyId) }
+          : p
+      )
+    );
+  };
+
+  const handlePingProviderOrKey = async (
+    provider: ProviderConfig,
+    keyEntry?: ProviderKeyEntry
+  ) => {
+    const pingId = keyEntry ? keyEntry.id : provider.id;
+    setTestingKeyId(pingId);
+    try {
+      const apiKey = keyEntry ? await decryptSecret(keyEntry.encryptedKey) : undefined;
+      const res = await fetch('/api/router/health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: provider.kind,
+          baseUrl: provider.baseUrl,
+          apiKey,
+          customHeaders: provider.customHeaders,
+          model: provider.defaultModel,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        latencyMs: number;
+        status: number;
+        message: string;
+        models?: string[];
+      };
+
+      onUpdateProviders(
+        providers.map((p) => {
+          if (p.id !== provider.id) return p;
+          const mergedModels =
+            data.models && data.models.length > 0
+              ? Array.from(new Set([...p.models, ...data.models])).slice(0, 60)
+              : p.models;
+          if (!keyEntry) {
+            return { ...p, models: mergedModels };
+          }
+          return {
+            ...p,
+            models: mergedModels,
+            keys: p.keys.map((k) =>
+              k.id === keyEntry.id
+                ? {
+                    ...k,
+                    healthStatus: data.ok
+                      ? 'healthy'
+                      : data.status === 429
+                        ? 'degraded'
+                        : 'error',
+                    lastLatencyMs: data.latencyMs,
+                    lastCheckedAt: Date.now(),
+                    lastError: data.ok ? undefined : data.message,
+                  }
+                : k
+            ),
+          };
+        })
+      );
+
+      notify(`${provider.name}: ${data.message} (${data.latencyMs}ms)`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Ping failed');
+    } finally {
+      setTestingKeyId(null);
+    }
+  };
+
+  const handleDiscoverModels = async (provider: ProviderConfig) => {
+    setDiscoveringProvId(provider.id);
+    try {
+      const firstKey = provider.keys.find((k) => k.enabled);
+      const apiKey = firstKey ? await decryptSecret(firstKey.encryptedKey) : undefined;
+      const res = await fetch('/api/router/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: provider.kind,
+          baseUrl: provider.baseUrl,
+          apiKey,
+          customHeaders: provider.customHeaders,
+        }),
+      });
+      const data = (await res.json()) as { models?: string[]; error?: string; latencyMs?: number };
+      if (!res.ok || !data.models?.length) {
+        notify(data.error || 'No models returned');
+        return;
+      }
+      onUpdateProviders(
+        providers.map((p) =>
+          p.id === provider.id
+            ? {
+                ...p,
+                models: Array.from(new Set([...data.models!, ...p.models])).slice(0, 80),
+                defaultModel: data.models![0] || p.defaultModel,
+              }
+            : p
+        )
+      );
+      notify(
+        language === 'fa'
+          ? `${data.models.length} مدل از ${provider.name} کشف شد`
+          : `Discovered ${data.models.length} models from ${provider.name}`
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Model discovery failed');
+    } finally {
+      setDiscoveringProvId(null);
+    }
+  };
+
+  const handleConnectGateway = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!gwUrl.trim()) return;
+    setGwBusy(true);
+    try {
+      const cleanUrl = gwUrl.trim().replace(/\/+$/, '');
+      const res = await fetch('/api/router/health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'cloudflare-worker',
+          baseUrl: cleanUrl,
+          apiKey: gwToken.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        latencyMs: number;
+        message: string;
+        models?: string[];
+      };
+
+      const discoveredModels =
+        data.models && data.models.length > 0 ? data.models : ['auto'];
+
+      const keys: ProviderKeyEntry[] = gwToken.trim()
+        ? [
+            {
+              id: `key_${Date.now()}`,
+              label: 'Gateway Token',
+              maskedPreview: maskApiKey(gwToken),
+              encryptedKey: await encryptSecret(gwToken.trim()),
+              enabled: true,
+              healthStatus: data.ok ? 'healthy' : 'error',
+              lastLatencyMs: data.latencyMs,
+              lastCheckedAt: Date.now(),
+              lastError: data.ok ? undefined : data.message,
+              usageCount: 0,
+            },
+          ]
+        : [];
+
+      const created: ProviderConfig = {
+        id: `gw_${Date.now()}`,
+        name: gwName.trim() || 'Cloudflare 9Router',
+        kind: 'cloudflare-worker',
+        baseUrl: cleanUrl,
+        models: discoveredModels,
+        defaultModel: discoveredModels[0],
+        keyStrategy: 'priority',
+        roundRobinIndex: 0,
+        keys,
+        enabled: true,
+      };
+
+      onUpdateProviders([...providers, created]);
+      onSelectActiveRoute({
+        type: 'provider',
+        providerId: created.id,
+        model: created.defaultModel,
+      });
+      notify(
+        `${created.name}: ${data.message} (${data.latencyMs}ms)`
+      );
+      setGwUrl('');
+      setGwToken('');
+      setSubTab('providers');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Connection failed');
+    } finally {
+      setGwBusy(false);
+    }
+  };
+
+  const handleSaveCombo = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!comboName.trim() || comboTiers.length === 0) return;
+    const created: ComboConfig = {
+      id: `combo_${Date.now()}`,
+      name: comboName.trim(),
+      description: comboDesc.trim(),
+      strategy: comboStrategy,
+      roundRobinIndex: 0,
+      tiers: comboTiers,
+    };
+    onUpdateCombos([...combos, created]);
+    onSelectActiveRoute({ type: 'combo', comboId: created.id });
+    setShowAddCombo(false);
+    setComboName('');
+    setComboDesc('');
+    notify(language === 'fa' ? `کمبو ${created.name} ساخته و فعال شد` : `Combo ${created.name} created`);
+  };
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="max-w-5xl mx-auto p-4 sm:p-6 space-y-6">
+        {/* Header & Sub-tab Segmented Bar */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-xl font-bold text-[var(--text-primary)]">{t.router.title}</h2>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 rounded-2xl bg-[var(--bg-surface-tonal)] self-start">
+            <button
+              type="button"
+              onClick={() => setSubTab('providers')}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                subTab === 'providers'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t.router.tabProviders}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('combos')}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                subTab === 'combos'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t.router.tabCombos}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('gateway')}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                subTab === 'gateway'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t.router.tabGateway}
+            </button>
+          </div>
+        </div>
+
+        {feedbackMsg && (
+          <div className="px-4 py-3 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] text-sm font-medium">
+            {feedbackMsg}
+          </div>
+        )}
+
+        {/* SUB-TAB 1: PROVIDERS & CUSTOM PROVIDERS */}
+        {subTab === 'providers' && (
+          <div className="space-y-6">
+            {/* Quick Presets + Custom Provider CTA */}
+            <div className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-sm font-semibold text-[var(--text-primary)]">
+                  {t.router.presetsTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProvName('');
+                    setProvBaseUrl('https://');
+                    setProvModels('');
+                    setProvHeaders('');
+                    setProvInitialKey('');
+                    setProvKind('custom');
+                    setShowAddProvider(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold hover:opacity-90 transition-opacity whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{t.router.addCustomProvider}</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {PROVIDER_PRESETS.map((preset) => (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    onClick={() => applyPreset(preset)}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] text-xs font-medium hover:bg-[var(--bg-surface-elevated)] transition-colors"
+                  >
+                    + {preset.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Provider List */}
+            <div className="space-y-4">
+              {providers.map((provider) => {
+                const isBuiltIn = provider.kind === 'built-in-gemini';
+                const isActive =
+                  activeRoute.type === 'provider' && activeRoute.providerId === provider.id;
+                const keyDraft = newKeyInput[provider.id] ?? { label: '', key: '' };
+
+                return (
+                  <div
+                    key={provider.id}
+                    className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2.5 flex-wrap">
+                          <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                            {provider.name}
+                          </h3>
+                          <span className="text-xs text-[var(--text-muted)]">
+                            {isBuiltIn
+                              ? `· ${t.router.builtInBadge}`
+                              : `· ${provider.models.length} models`}
+                          </span>
+                        </div>
+                        {provider.baseUrl && (
+                          <div className="text-xs font-mono text-[var(--text-muted)] truncate" dir="ltr">
+                            {provider.baseUrl}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <select
+                          value={provider.defaultModel}
+                          onChange={(e) => {
+                            const nextModel = e.target.value;
+                            onUpdateProviders(
+                              providers.map((p) =>
+                                p.id === provider.id ? { ...p, defaultModel: nextModel } : p
+                              )
+                            );
+                            if (isActive) {
+                              onSelectActiveRoute({
+                                type: 'provider',
+                                providerId: provider.id,
+                                model: nextModel,
+                              });
+                            }
+                          }}
+                          dir="ltr"
+                          className="min-h-[40px] max-w-[210px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
+                        >
+                          {provider.models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSelectActiveRoute({
+                              type: 'provider',
+                              providerId: provider.id,
+                              model: provider.defaultModel,
+                            })
+                          }
+                          className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                            isActive
+                              ? 'bg-[var(--accent)] text-[var(--accent-on)]'
+                              : 'bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)]'
+                          }`}
+                        >
+                          {isActive ? <Check className="w-4 h-4 inline me-1" /> : null}
+                          {t.router.useNow}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handlePingProviderOrKey(provider)}
+                          disabled={testingKeyId === provider.id}
+                          className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]"
+                        >
+                          <Activity className="w-3.5 h-3.5" />
+                          <span>
+                            {testingKeyId === provider.id ? t.router.testing : t.router.testHealth}
+                          </span>
+                        </button>
+
+                        {!isBuiltIn && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleDiscoverModels(provider)}
+                              disabled={discoveringProvId === provider.id}
+                              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${
+                                  discoveringProvId === provider.id ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>{t.router.discoverModels}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateProviders(providers.filter((p) => p.id !== provider.id));
+                                if (isActive) {
+                                  onSelectActiveRoute({
+                                    type: 'combo',
+                                    comboId: combos[0]?.id || 'combo-smart-auto',
+                                  });
+                                }
+                              }}
+                              aria-label={t.router.deleteProvider}
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--bg-surface-tonal)]"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* External Provider Key Pool (Never rendered for server-managed Built-in Gemini) */}
+                    {!isBuiltIn && (
+                      <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
+                            <KeyRound className="w-3.5 h-3.5 text-[var(--accent)]" />
+                            {language === 'fa' ? 'استخر کلیدها (رمزنگاری محلی AES-GCM)' : 'Key Pool (Local AES-GCM)'}
+                          </span>
+                          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-surface-tonal)]">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProviders(
+                                  providers.map((p) =>
+                                    p.id === provider.id
+                                      ? { ...p, keyStrategy: 'round-robin' }
+                                      : p
+                                  )
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium ${
+                                provider.keyStrategy === 'round-robin'
+                                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {t.router.strategyRoundRobin}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProviders(
+                                  providers.map((p) =>
+                                    p.id === provider.id
+                                      ? { ...p, keyStrategy: 'priority' }
+                                      : p
+                                  )
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium ${
+                                provider.keyStrategy === 'priority'
+                                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                                  : 'text-[var(--text-muted)]'
+                              }`}
+                            >
+                              {t.router.strategyPriority}
+                            </button>
+                          </div>
+                        </div>
+
+                        {provider.keys.length === 0 ? (
+                          <p className="text-xs text-[var(--text-muted)]">{t.router.noKeysHint}</p>
+                        ) : (
+                          <div className="divide-y divide-[var(--border-hairline)] rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden">
+                            {provider.keys.map((k) => {
+                              const cooling = Boolean(k.cooldownUntil && k.cooldownUntil > Date.now());
+                              const statusText = cooling
+                                ? t.router.cooldownActive
+                                : k.healthStatus === 'healthy'
+                                  ? t.router.healthy
+                                  : k.healthStatus === 'degraded'
+                                    ? t.router.degraded
+                                    : k.healthStatus === 'error'
+                                      ? t.router.error
+                                      : t.router.untested;
+
+                              return (
+                                <div
+                                  key={k.id}
+                                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                                      <span>{k.label}</span>
+                                      <span className="font-mono text-[var(--text-muted)]" dir="ltr">
+                                        {k.maskedPreview}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                                      <span
+                                        className={
+                                          k.healthStatus === 'healthy'
+                                            ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                            : k.healthStatus === 'error'
+                                              ? 'text-red-500 font-medium'
+                                              : ''
+                                        }
+                                      >
+                                        {statusText}
+                                      </span>
+                                      {k.lastLatencyMs !== undefined && ` · ${k.lastLatencyMs} ms`}
+                                      {` · ${k.usageCount} req`}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePingProviderOrKey(provider, k)}
+                                      disabled={testingKeyId === k.id}
+                                      className="min-h-[36px] px-2.5 rounded-lg bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)]"
+                                    >
+                                      {testingKeyId === k.id ? t.router.testing : t.router.testHealth}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveKey(provider.id, k.id)}
+                                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-red-500"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Inline Add Key Row */}
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <input
+                            type="text"
+                            value={keyDraft.label}
+                            onChange={(e) =>
+                              setNewKeyInput((prev) => ({
+                                ...prev,
+                                [provider.id]: { ...keyDraft, label: e.target.value },
+                              }))
+                            }
+                            placeholder={t.router.keyLabelPlaceholder}
+                            className="sm:col-span-3 min-h-[42px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                          />
+                          <input
+                            type="password"
+                            dir="ltr"
+                            value={keyDraft.key}
+                            onChange={(e) =>
+                              setNewKeyInput((prev) => ({
+                                ...prev,
+                                [provider.id]: { ...keyDraft, key: e.target.value },
+                              }))
+                            }
+                            placeholder={t.router.keyPlaceholder}
+                            className="sm:col-span-7 min-h-[42px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleAddKeyToProvider(provider.id)}
+                            className="sm:col-span-2 min-h-[42px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--accent)] hover:text-[var(--accent-on)] transition-colors"
+                          >
+                            {t.router.addKey}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* SUB-TAB 2: COMBOS & AUTO-FALLBACK */}
+        {subTab === 'combos' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <p className="text-sm text-[var(--text-secondary)]">
+                {language === 'fa'
+                  ? 'چند مدل و ارائه‌دهنده را در یک زنجیره هوشمند ترکیب کنید تا در خطای 429 یا قطعی، روتر خودکار به لایه بعدی سوئیچ کند.'
+                  : 'Chain multiple providers and models so 429 rate limits or errors fail over automatically.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowAddCombo(true)}
+                className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{t.router.addCombo}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {combos.map((combo) => {
+                const isActive =
+                  activeRoute.type === 'combo' && activeRoute.comboId === combo.id;
+                return (
+                  <div
+                    key={combo.id}
+                    className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-base font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                            <Layers className="w-4 h-4 text-[var(--accent)]" />
+                            <span>{combo.name}</span>
+                          </h3>
+                          {combo.description && (
+                            <p className="text-xs text-[var(--text-muted)] mt-1">
+                              {combo.description}
+                            </p>
+                          )}
+                        </div>
+                        {combo.id !== 'combo-smart-auto' && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateCombos(combos.filter((c) => c.id !== combo.id))
+                            }
+                            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="text-xs text-[var(--text-secondary)]">
+                        {combo.strategy === 'fallback-chain'
+                          ? t.router.stratFallback
+                          : combo.strategy === 'round-robin'
+                            ? t.router.stratRoundRobin
+                            : t.router.stratFastest}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {combo.tiers.map((tier, idx) => {
+                          const prov = providers.find((p) => p.id === tier.providerId);
+                          return (
+                            <div
+                              key={tier.id}
+                              className="px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-center justify-between gap-2 text-xs"
+                            >
+                              <span className="font-medium text-[var(--text-primary)] truncate">
+                                {idx + 1}. {prov?.name || tier.providerId}
+                              </span>
+                              <span className="font-mono text-[var(--text-muted)] truncate" dir="ltr">
+                                {tier.model}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onSelectActiveRoute({ type: 'combo', comboId: combo.id })}
+                      className={`w-full min-h-[42px] rounded-xl text-xs font-semibold transition-colors ${
+                        isActive
+                          ? 'bg-[var(--accent)] text-[var(--accent-on)]'
+                          : 'bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)]'
+                      }`}
+                    >
+                      {isActive ? <Check className="w-4 h-4 inline me-1" /> : null}
+                      {t.router.useNow}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* SUB-TAB 3: CLOUDFLARE WORKER / PERSONAL 9ROUTER GATEWAY */}
+        {subTab === 'gateway' && (
+          <form
+            onSubmit={handleConnectGateway}
+            className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 space-y-5 max-w-2xl"
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
+                <Cloud className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  {t.router.gatewayTitle}
+                </h3>
+                <p className="text-sm text-[var(--text-secondary)] leading-6">
+                  {t.router.gatewayDesc}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  {t.router.providerName}
+                </label>
+                <input
+                  type="text"
+                  value={gwName}
+                  onChange={(e) => setGwName(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  {t.router.baseUrl}
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  required
+                  value={gwUrl}
+                  onChange={(e) => setGwUrl(e.target.value)}
+                  placeholder={t.router.gatewayUrlPlaceholder}
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+                  {t.router.gatewayTokenPlaceholder}
+                </label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  value={gwToken}
+                  onChange={(e) => setGwToken(e.target.value)}
+                  placeholder="Bearer token / API key"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={gwBusy}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[46px] px-6 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-sm font-semibold hover:opacity-90 disabled:opacity-50"
+            >
+              <Server className="w-4 h-4" />
+              <span>{gwBusy ? t.router.testing : t.router.connectAndDiscover}</span>
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* ADD CUSTOM PROVIDER MODAL */}
+      {showAddProvider && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleSaveCustomProvider}
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {t.router.addCustomProvider}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddProvider(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.router.providerName}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={provName}
+                  onChange={(e) => setProvName(e.target.value)}
+                  placeholder="e.g. DeepSeek, OpenRouter, My Custom Gateway"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.router.baseUrl}
+                </label>
+                <input
+                  type="url"
+                  dir="ltr"
+                  required
+                  value={provBaseUrl}
+                  onChange={(e) => setProvBaseUrl(e.target.value)}
+                  placeholder="https://api.example.com/v1"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.router.modelsList}
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={provModels}
+                  onChange={(e) => setProvModels(e.target.value)}
+                  placeholder="deepseek-chat, llama-3.3-70b-versatile"
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.router.keyPlaceholder}
+                </label>
+                <input
+                  type="password"
+                  dir="ltr"
+                  value={provInitialKey}
+                  onChange={(e) => setProvInitialKey(e.target.value)}
+                  placeholder="sk-..."
+                  className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-sm text-[var(--text-primary)]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                  {t.router.customHeaders}
+                </label>
+                <textarea
+                  dir="ltr"
+                  rows={2}
+                  value={provHeaders}
+                  onChange={(e) => setProvHeaders(e.target.value)}
+                  placeholder='{"HTTP-Referer": "https://9router.app"}'
+                  className="w-full p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddProvider(false)}
+                className="min-h-[44px] px-4 rounded-xl text-sm text-[var(--text-secondary)]"
+              >
+                {t.files.cancel}
+              </button>
+              <button
+                type="submit"
+                className="min-h-[44px] px-5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-sm font-semibold"
+              >
+                {t.router.saveProvider}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ADD COMBO MODAL */}
+      {showAddCombo && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-4">
+          <form
+            onSubmit={handleSaveCombo}
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {t.router.addCombo}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddCombo(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <input
+                type="text"
+                required
+                value={comboName}
+                onChange={(e) => setComboName(e.target.value)}
+                placeholder={t.router.comboName}
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)]"
+              />
+              <input
+                type="text"
+                value={comboDesc}
+                onChange={(e) => setComboDesc(e.target.value)}
+                placeholder={t.router.comboDesc}
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)]"
+              />
+              <select
+                value={comboStrategy}
+                onChange={(e) => setComboStrategy(e.target.value as ComboConfig['strategy'])}
+                className="w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)]"
+              >
+                <option value="fallback-chain">{t.router.stratFallback}</option>
+                <option value="round-robin">{t.router.stratRoundRobin}</option>
+                <option value="fastest-healthy">{t.router.stratFastest}</option>
+              </select>
+
+              <div className="space-y-2">
+                {comboTiers.map((tier, idx) => {
+                  const selectedProv = providers.find((p) => p.id === tier.providerId) || providers[0];
+                  return (
+                    <div
+                      key={tier.id}
+                      className="p-3 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
+                    >
+                      <select
+                        value={tier.providerId}
+                        onChange={(e) => {
+                          const nextProv = providers.find((p) => p.id === e.target.value);
+                          setComboTiers((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? {
+                                    ...item,
+                                    providerId: e.target.value,
+                                    model: nextProv?.defaultModel || 'auto',
+                                  }
+                                : item
+                            )
+                          );
+                        }}
+                        className="sm:col-span-5 min-h-[40px] px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
+                      >
+                        {providers.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        value={tier.model}
+                        dir="ltr"
+                        onChange={(e) =>
+                          setComboTiers((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, model: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="sm:col-span-6 min-h-[40px] px-2.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
+                      >
+                        {(selectedProv?.models ?? ['auto']).map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setComboTiers((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        disabled={comboTiers.length <= 1}
+                        className="sm:col-span-1 min-h-[36px] flex items-center justify-center text-[var(--text-muted)] hover:text-red-500 disabled:opacity-30"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setComboTiers((prev) => [
+                      ...prev,
+                      {
+                        id: `tier_${Date.now()}`,
+                        providerId: providers[0].id,
+                        model: providers[0].defaultModel,
+                        tierLabel: `Tier ${prev.length + 1}`,
+                      },
+                    ])
+                  }
+                  className="w-full min-h-[40px] rounded-xl border border-dashed border-[var(--border-strong)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  + {t.router.addTier}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddCombo(false)}
+                className="min-h-[44px] px-4 rounded-xl text-sm text-[var(--text-secondary)]"
+              >
+                {t.files.cancel}
+              </button>
+              <button
+                type="submit"
+                className="min-h-[44px] px-5 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-sm font-semibold"
+              >
+                {t.router.saveCombo}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

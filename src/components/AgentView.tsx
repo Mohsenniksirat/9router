@@ -1,0 +1,1750 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileCode2,
+  FolderTree,
+  History,
+  ImagePlus,
+  Layers,
+  Loader2,
+  Mic,
+  MicOff,
+  Paperclip,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { getCopy } from '../i18n';
+import {
+  commitPreparedMutation,
+  executeReadOnlyTool,
+  MUTATING_TOOLS,
+  prepareMutatingTool,
+  READ_ONLY_TOOLS,
+  type PreparedMutation,
+} from '../lib/agentTools';
+import { decryptSecret } from '../lib/cryptoVault';
+import {
+  exportWorkspaceAsZip,
+  getWorkspaceNode,
+  restoreCheckpoint,
+} from '../lib/workspaceDb';
+import type {
+  ActiveRouteSelection,
+  AgentMode,
+  AgentToolStep,
+  AppLanguage,
+  ChatAttachment,
+  ChatMessage,
+  ChatSession,
+  ComboConfig,
+  FileCheckpoint,
+  ProviderConfig,
+  RouteAttemptSummary,
+  UsageRecord,
+  WorkspaceNode,
+} from '../types';
+import { DiffViewer } from './DiffViewer';
+import { MarkdownRenderer } from './MarkdownRenderer';
+
+interface AgentViewProps {
+  language: AppLanguage;
+  rtkCompression: boolean;
+  providers: ProviderConfig[];
+  combos: ComboConfig[];
+  activeRoute: ActiveRouteSelection;
+  sessions: ChatSession[];
+  activeSessionId: string;
+  workspaceNodes: WorkspaceNode[];
+  checkpoints: FileCheckpoint[];
+  draftInjection: string | null;
+  onConsumeDraftInjection: () => void;
+  onSelectActiveRoute: (route: ActiveRouteSelection) => void;
+  onSelectSession: (id: string) => void;
+  onCreateSession: () => void;
+  onDeleteSession: (id: string) => void;
+  onUpdateSession: (session: ChatSession) => void;
+  onUpdateProviders: (next: ProviderConfig[]) => void;
+  onLogUsage: (record: UsageRecord) => void;
+  onRefreshWorkspace: () => Promise<void>;
+  onNavigateFiles: () => void;
+}
+
+interface ServerToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface PendingApprovalState {
+  messageId: string;
+  stepId: string;
+  toolCall: ServerToolCall;
+  prepared: PreparedMutation;
+  resolve: (decision: 'approve' | 'approve_all' | 'reject') => void;
+}
+
+const SLASH_COMMANDS = [
+  { cmd: '/plan', fa: 'تغییر به حالت برنامه‌ریزی (فقط خواندن)', en: 'Switch to Plan mode (read-only)' },
+  { cmd: '/build', fa: 'تغییر به حالت ساخت و ویرایش فایل', en: 'Switch to Build mode (read/write)' },
+  { cmd: '/chat', fa: 'حالت چت ساده بدون ابزار فایل', en: 'Plain chat mode (no tools)' },
+  { cmd: '/tree', fa: 'نمایش لیست فایل‌های فضای کاری', en: 'List workspace files' },
+  { cmd: '/export', fa: 'دانلود ZIP کل فضای کاری', en: 'Export workspace as ZIP' },
+  { cmd: '/clear', fa: 'پاکسازی پیام‌های نشست فعلی', en: 'Clear current session messages' },
+];
+
+export const AgentView: React.FC<AgentViewProps> = ({
+  language,
+  rtkCompression,
+  providers,
+  combos,
+  activeRoute,
+  sessions,
+  activeSessionId,
+  workspaceNodes,
+  checkpoints,
+  draftInjection,
+  onConsumeDraftInjection,
+  onSelectActiveRoute,
+  onSelectSession,
+  onCreateSession,
+  onDeleteSession,
+  onUpdateSession,
+  onUpdateProviders,
+  onLogUsage,
+  onRefreshWorkspace,
+  onNavigateFiles,
+}) => {
+  const t = getCopy(language);
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+
+  const [input, setInput] = useState('');
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [isBusy, setIsBusy] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [showRouteSheet, setShowRouteSheet] = useState(false);
+  const [showSessionsSheet, setShowSessionsSheet] = useState(false);
+  const [showCheckpointsSheet, setShowCheckpointsSheet] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<PendingApprovalState | null>(null);
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [toast, setToast] = useState<string | null>(null);
+
+  const abortRef = useRef(false);
+  const sessionRef = useRef(activeSession);
+  sessionRef.current = activeSession;
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
+  const autoApproveRef = useRef(activeSession.autoApproveBuild);
+  autoApproveRef.current = activeSession.autoApproveBuild;
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const textFileInputRef = useRef<HTMLInputElement>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    if (draftInjection) {
+      setInput((prev) => (prev ? `${prev} @${draftInjection} ` : `@${draftInjection} `));
+      onConsumeDraftInjection();
+    }
+  }, [draftInjection, onConsumeDraftInjection]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeSession.messages.length, pendingApproval]);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 2600);
+  };
+
+  const activeRouteLabel = useMemo(() => {
+    if (activeRoute.type === 'combo') {
+      const c = combos.find((x) => x.id === activeRoute.comboId);
+      return c ? c.name : 'Smart Auto Fallback';
+    }
+    const p = providers.find((x) => x.id === activeRoute.providerId);
+    return p ? `${p.name} · ${activeRoute.model}` : activeRoute.model;
+  }, [activeRoute, combos, providers]);
+
+  // @file mention and /slash autocomplete detection
+  const workspaceFiles = useMemo(
+    () => workspaceNodes.filter((n) => n.kind === 'file'),
+    [workspaceNodes]
+  );
+
+  const mentionMatch = useMemo(() => {
+    const m = input.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!m) return null;
+    const query = m[1].toLowerCase();
+    return workspaceFiles
+      .filter((f) => f.path.toLowerCase().includes(query) || f.name.toLowerCase().includes(query))
+      .slice(0, 6);
+  }, [input, workspaceFiles]);
+
+  const slashMatch = useMemo(() => {
+    if (!input.startsWith('/')) return null;
+    const q = input.trim().toLowerCase();
+    if (q.includes(' ')) return null;
+    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  }, [input]);
+
+  const insertMention = (path: string) => {
+    setInput((prev) => prev.replace(/@[^\s@]*$/, `@${path} `));
+  };
+
+  const buildTargetsForRequest = async () => {
+    const now = Date.now();
+    const list = providersRef.current;
+
+    const resolveProviderTarget = async (providerId: string, model: string) => {
+      const prov = list.find((p) => p.id === providerId && p.enabled);
+      if (!prov) return null;
+
+      if (prov.kind === 'built-in-gemini') {
+        return {
+          providerId: prov.id,
+          providerName: prov.name,
+          kind: prov.kind,
+          model: model || prov.defaultModel,
+          keys: [],
+        };
+      }
+
+      // Order keys according to provider strategy (Round-Robin vs Priority) and skip active cooldowns
+      const enabledKeys = prov.keys.filter((k) => k.enabled);
+      const healthy = enabledKeys.filter((k) => !k.cooldownUntil || k.cooldownUntil <= now);
+      const ordered = healthy.length > 0 ? healthy : enabledKeys;
+
+      let rotated = ordered;
+      if (prov.keyStrategy === 'round-robin' && ordered.length > 1) {
+        const offset = prov.roundRobinIndex % ordered.length;
+        rotated = [...ordered.slice(offset), ...ordered.slice(0, offset)];
+      }
+
+      const decryptedKeys = await Promise.all(
+        rotated.map(async (k) => ({
+          id: k.id,
+          label: k.label,
+          apiKey: await decryptSecret(k.encryptedKey),
+        }))
+      );
+
+      return {
+        providerId: prov.id,
+        providerName: prov.name,
+        kind: prov.kind,
+        baseUrl: prov.baseUrl,
+        model: model || prov.defaultModel,
+        customHeaders: prov.customHeaders,
+        keys: decryptedKeys,
+      };
+    };
+
+    const targets = [];
+    if (activeRoute.type === 'combo') {
+      const combo = combos.find((c) => c.id === activeRoute.comboId) ?? combos[0];
+      if (combo) {
+        let tiers = [...combo.tiers];
+        if (combo.strategy === 'round-robin' && tiers.length > 1) {
+          const offset = combo.roundRobinIndex % tiers.length;
+          tiers = [...tiers.slice(offset), ...tiers.slice(0, offset)];
+        } else if (combo.strategy === 'fastest-healthy') {
+          tiers.sort((a, b) => {
+            const pa = list.find((p) => p.id === a.providerId);
+            const pb = list.find((p) => p.id === b.providerId);
+            const la = pa?.keys[0]?.lastLatencyMs ?? 9999;
+            const lb = pb?.keys[0]?.lastLatencyMs ?? 9999;
+            return la - lb;
+          });
+        }
+        for (const tier of tiers) {
+          const resolved = await resolveProviderTarget(tier.providerId, tier.model);
+          if (resolved) targets.push(resolved);
+        }
+      }
+    } else {
+      const resolved = await resolveProviderTarget(
+        activeRoute.providerId,
+        activeRoute.model
+      );
+      if (resolved) targets.push(resolved);
+    }
+
+    // Guarantee Built-in Gemini as final safety net if everything else was removed
+    if (targets.length === 0) {
+      const builtIn = await resolveProviderTarget('builtin-gemini', 'gemini-4-hydrogen');
+      if (builtIn) targets.push(builtIn);
+    }
+    return targets;
+  };
+
+  const applyAttemptTelemetryToProviders = (attempts: RouteAttemptSummary[]) => {
+    if (!attempts.length) return;
+    const now = Date.now();
+    const updated = providersRef.current.map((p) => {
+      const related = attempts.filter((a) => a.providerId === p.id);
+      if (!related.length) return p;
+      const nextRr = p.keyStrategy === 'round-robin' ? p.roundRobinIndex + 1 : p.roundRobinIndex;
+      return {
+        ...p,
+        roundRobinIndex: nextRr,
+        keys: p.keys.map((k) => {
+          const att = related.find((a) => a.keyId === k.id);
+          if (!att) return k;
+          if (att.status === 'success') {
+            return {
+              ...k,
+              healthStatus: 'healthy' as const,
+              lastLatencyMs: att.latencyMs,
+              lastCheckedAt: now,
+              cooldownUntil: undefined,
+              usageCount: k.usageCount + 1,
+            };
+          }
+          if (att.status === 'rate_limited') {
+            return {
+              ...k,
+              healthStatus: 'degraded' as const,
+              lastLatencyMs: att.latencyMs,
+              lastCheckedAt: now,
+              lastError: att.error,
+              cooldownUntil: now + 60_000,
+            };
+          }
+          return {
+            ...k,
+            healthStatus: 'error' as const,
+            lastLatencyMs: att.latencyMs,
+            lastCheckedAt: now,
+            lastError: att.error,
+          };
+        }),
+      };
+    });
+    onUpdateProviders(updated);
+  };
+
+  const buildSystemInstruction = (mode: AgentMode) => {
+    const fileList = workspaceFiles
+      .slice(0, 35)
+      .map((f) => `- ${f.path}`)
+      .join('\n');
+    const langHint =
+      language === 'fa'
+        ? 'Respond in Persian (Farsi) unless the user writes in English or asks for code/English output.'
+        : 'Respond in English unless the user writes in another language.';
+
+    if (mode === 'off') {
+      return `You are 9Router Android, a concise, accurate AI assistant. ${langHint}`;
+    }
+
+    if (mode === 'plan') {
+      return `You are 9Router Android Agent in PLAN MODE (inspired by OpenCode & Antigravity).
+You can inspect the user's phone workspace using read-only tools (list_files, read_file, search_files).
+Do NOT claim to modify files in Plan mode—instead inspect relevant files and present a crisp step-by-step plan.
+Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
+    }
+
+    return `You are 9Router Android Agent in BUILD MODE (inspired by OpenCode & Antigravity).
+You have full file workspace tools: list_files, read_file, search_files, write_file, patch_file, delete_file, create_folder.
+Always read existing files before patching or modifying them. Prefer patch_file for targeted edits and write_file for new files.
+Every mutating tool shows a live Diff to the user for approval before writing.
+Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
+  };
+
+  const handleSlashCommand = async (raw: string): Promise<boolean> => {
+    const cmd = raw.trim().toLowerCase();
+    if (cmd === '/plan') {
+      onUpdateSession({ ...activeSession, agentMode: 'plan' });
+      showToast(t.agent.planHint);
+      setInput('');
+      return true;
+    }
+    if (cmd === '/build') {
+      onUpdateSession({ ...activeSession, agentMode: 'build' });
+      showToast(t.agent.buildHint);
+      setInput('');
+      return true;
+    }
+    if (cmd === '/chat') {
+      onUpdateSession({ ...activeSession, agentMode: 'off' });
+      setInput('');
+      return true;
+    }
+    if (cmd === '/clear') {
+      onUpdateSession({ ...activeSession, messages: [], updatedAt: Date.now() });
+      setInput('');
+      return true;
+    }
+    if (cmd === '/export') {
+      const blob = await exportWorkspaceAsZip();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `9router-workspace-${new Date().toISOString().slice(0, 10)}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setInput('');
+      return true;
+    }
+    if (cmd === '/tree') {
+      const treeLines = workspaceNodes
+        .map((n) => (n.kind === 'folder' ? `📁 ${n.path}` : `📄 ${n.path}`))
+        .join('\n');
+      const sysMsg: ChatMessage = {
+        id: `msg_${Date.now()}`,
+        role: 'assistant',
+        content: `\`\`\`text\n${treeLines || '(empty workspace)'}\n\`\`\``,
+        createdAt: Date.now(),
+      };
+      onUpdateSession({
+        ...activeSession,
+        messages: [...activeSession.messages, sysMsg],
+        updatedAt: Date.now(),
+      });
+      setInput('');
+      return true;
+    }
+    return false;
+  };
+
+  const handleSend = async (overrideText?: string) => {
+    const text = (overrideText ?? input).trim();
+    if ((!text && attachments.length === 0) || isBusy) return;
+
+    if (text.startsWith('/') && !text.includes(' ')) {
+      const handled = await handleSlashCommand(text);
+      if (handled) return;
+    }
+
+    abortRef.current = false;
+    setIsBusy(true);
+    setInput('');
+
+    // Extract @file mentions and load their content into context
+    const mentionedPaths = Array.from(
+      new Set(
+        Array.from(text.matchAll(/@(\/[^\s]+|[a-zA-Z0-9._/-]+\.[a-zA-Z0-9]+)/g)).map(
+          (m) => (m[1].startsWith('/') ? m[1] : `/${m[1]}`)
+        )
+      )
+    );
+
+    let enrichedUserText = text;
+    if (mentionedPaths.length > 0) {
+      const loadedSnippets: string[] = [];
+      for (const mp of mentionedPaths.slice(0, 5)) {
+        const node = await getWorkspaceNode(mp);
+        if (node && node.kind === 'file') {
+          loadedSnippets.push(
+            `[Referenced file ${node.path}]:\n\`\`\`\n${node.content.slice(0, 6000)}\n\`\`\``
+          );
+        }
+      }
+      if (loadedSnippets.length > 0) {
+        enrichedUserText = `${text}\n\n${loadedSnippets.join('\n\n')}`;
+      }
+    }
+
+    const userMsg: ChatMessage = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      content: text,
+      createdAt: Date.now(),
+      attachments: attachments.length ? [...attachments] : undefined,
+      mentionedFiles: mentionedPaths.length ? mentionedPaths : undefined,
+    };
+
+    const assistantMsgId = `a_${Date.now() + 1}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now() + 1,
+      toolSteps: [],
+    };
+
+    const nextTitle =
+      activeSession.messages.length === 0 && text
+        ? text.slice(0, 38)
+        : activeSession.title;
+
+    let currentSession: ChatSession = {
+      ...activeSession,
+      title: nextTitle,
+      updatedAt: Date.now(),
+      messages: [...activeSession.messages, userMsg, assistantMsg],
+    };
+    onUpdateSession(currentSession);
+    const currentAttachments = [...attachments];
+    setAttachments([]);
+
+    const updateAssistantMessage = (updater: (m: ChatMessage) => ChatMessage) => {
+      currentSession = {
+        ...sessionRef.current,
+        title: nextTitle,
+        updatedAt: Date.now(),
+        messages: currentSession.messages.map((m) =>
+          m.id === assistantMsgId ? updater(m) : m
+        ),
+      };
+      onUpdateSession(currentSession);
+    };
+
+    // Build LLM conversation history for the multi-step agent loop
+    const apiMessages: Array<Record<string, unknown>> = activeSession.messages
+      .slice(-14)
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+    // Include inline text files attached by user
+    const textFilesPrompt = currentAttachments
+      .filter((a) => !a.mimeType.startsWith('image/'))
+      .map((a) => {
+        try {
+          const decoded = decodeURIComponent(escape(atob(a.dataBase64)));
+          return `[Attached file ${a.name}]:\n\`\`\`\n${decoded.slice(0, 6000)}\n\`\`\``;
+        } catch {
+          return `[Attached file ${a.name}]`;
+        }
+      })
+      .join('\n\n');
+
+    apiMessages.push({
+      role: 'user',
+      content: [enrichedUserText, textFilesPrompt].filter(Boolean).join('\n\n'),
+      attachments: currentAttachments
+        .filter((a) => a.mimeType.startsWith('image/'))
+        .map((a) => ({
+          name: a.name,
+          mimeType: a.mimeType,
+          dataBase64: a.dataBase64,
+        })),
+    });
+
+    try {
+      let totalRtkSaved = 0;
+      const maxSteps = currentSession.agentMode === 'off' ? 1 : 7;
+
+      for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+        if (abortRef.current) break;
+
+        const targets = await buildTargetsForRequest();
+        const res = await fetch('/api/router/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targets,
+            messages: apiMessages,
+            systemInstruction: buildSystemInstruction(currentSession.agentMode),
+            agentMode: currentSession.agentMode,
+          }),
+        });
+
+        const data = (await res.json()) as {
+          error?: string;
+          text?: string;
+          toolCalls?: ServerToolCall[];
+          rawModelParts?: unknown[];
+          providerId?: string;
+          providerName?: string;
+          model?: string;
+          latencyMs?: number;
+          usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+          attempts?: RouteAttemptSummary[];
+        };
+
+        if (data.attempts) {
+          applyAttemptTelemetryToProviders(data.attempts);
+        }
+
+        if (!res.ok) {
+          const errText = data.error || 'Routing request failed';
+          updateAssistantMessage((m) => ({
+            ...m,
+            error: errText,
+          }));
+          onLogUsage({
+            id: `log_${Date.now()}`,
+            timestamp: Date.now(),
+            providerId: targets[0]?.providerId ?? 'unknown',
+            providerName: targets[0]?.providerName ?? 'Router',
+            model: targets[0]?.model ?? 'unknown',
+            success: false,
+            fallbackTriggered: (data.attempts?.length ?? 0) > 1,
+            latencyMs: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            totalTokens: 0,
+            rtkSavedTokens: totalRtkSaved,
+          });
+          break;
+        }
+
+        const attempts = data.attempts ?? [];
+        const fallbackUsed = attempts.length > 1;
+        const usage = data.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+
+        onLogUsage({
+          id: `log_${Date.now()}_${stepIdx}`,
+          timestamp: Date.now(),
+          providerId: data.providerId || 'builtin-gemini',
+          providerName: data.providerName || 'Gemini',
+          model: data.model || 'gemini-4-hydrogen',
+          success: true,
+          fallbackTriggered: fallbackUsed,
+          latencyMs: data.latencyMs ?? 0,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          totalTokens: usage.totalTokens,
+          rtkSavedTokens: totalRtkSaved,
+        });
+
+        const toolCalls = data.toolCalls ?? [];
+        updateAssistantMessage((m) => ({
+          ...m,
+          content: data.text ? (m.content ? `${m.content}\n\n${data.text}` : data.text) : m.content,
+          routing: {
+            providerName: data.providerName || 'Gemini',
+            model: data.model || 'gemini-4-hydrogen',
+            latencyMs: data.latencyMs ?? 0,
+            promptTokens: (m.routing?.promptTokens ?? 0) + usage.promptTokens,
+            completionTokens: (m.routing?.completionTokens ?? 0) + usage.completionTokens,
+            totalTokens: (m.routing?.totalTokens ?? 0) + usage.totalTokens,
+            fallbackUsed: Boolean(m.routing?.fallbackUsed || fallbackUsed),
+            attempts,
+          },
+        }));
+
+        if (toolCalls.length === 0) {
+          break;
+        }
+
+        // Push assistant tool-call turn into history
+        apiMessages.push({
+          role: 'assistant',
+          content: data.text || '',
+          toolCalls,
+          rawModelParts: data.rawModelParts,
+        });
+
+        // Execute each requested tool sequentially (pause for user Diff approval on mutations!)
+        for (const tc of toolCalls) {
+          if (abortRef.current) break;
+          const stepId = `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+          if (READ_ONLY_TOOLS.has(tc.name)) {
+            const newStep: AgentToolStep = {
+              id: stepId,
+              name: tc.name,
+              args: tc.args,
+              status: 'running',
+            };
+            updateAssistantMessage((m) => ({
+              ...m,
+              toolSteps: [...(m.toolSteps ?? []), newStep],
+            }));
+
+            const result = await executeReadOnlyTool(tc.name, tc.args, rtkCompression);
+            totalRtkSaved += result.savedTokens;
+
+            updateAssistantMessage((m) => ({
+              ...m,
+              toolSteps: (m.toolSteps ?? []).map((s) =>
+                s.id === stepId
+                  ? {
+                      ...s,
+                      status: 'completed',
+                      output: result.output,
+                      savedTokens: result.savedTokens,
+                    }
+                  : s
+              ),
+            }));
+
+            apiMessages.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: result.output,
+            });
+          } else if (MUTATING_TOOLS.has(tc.name)) {
+            if (currentSession.agentMode !== 'build') {
+              const denied = 'Mutation tools are disabled in Plan mode.';
+              apiMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: denied,
+              });
+              continue;
+            }
+
+            const prepared = await prepareMutatingTool(tc.name, tc.args);
+            if (prepared.error) {
+              const errStep: AgentToolStep = {
+                id: stepId,
+                name: tc.name,
+                args: tc.args,
+                status: 'error',
+                output: prepared.error,
+                summary: prepared.summary,
+              };
+              updateAssistantMessage((m) => ({
+                ...m,
+                toolSteps: [...(m.toolSteps ?? []), errStep],
+              }));
+              apiMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: `ERROR: ${prepared.error}`,
+              });
+              continue;
+            }
+
+            const awaitingStep: AgentToolStep = {
+              id: stepId,
+              name: tc.name,
+              args: tc.args,
+              status: autoApproveRef.current ? 'running' : 'awaiting_approval',
+              summary: prepared.summary,
+              diff: prepared.diff,
+            };
+            updateAssistantMessage((m) => ({
+              ...m,
+              toolSteps: [...(m.toolSteps ?? []), awaitingStep],
+            }));
+
+            let decision: 'approve' | 'approve_all' | 'reject' = 'approve';
+            if (!autoApproveRef.current) {
+              decision = await new Promise<'approve' | 'approve_all' | 'reject'>(
+                (resolve) => {
+                  setPendingApproval({
+                    messageId: assistantMsgId,
+                    stepId,
+                    toolCall: tc,
+                    prepared,
+                    resolve,
+                  });
+                }
+              );
+              setPendingApproval(null);
+            }
+
+            if (decision === 'approve_all') {
+              autoApproveRef.current = true;
+              currentSession = { ...currentSession, autoApproveBuild: true };
+              onUpdateSession(currentSession);
+            }
+
+            if (decision === 'reject') {
+              updateAssistantMessage((m) => ({
+                ...m,
+                toolSteps: (m.toolSteps ?? []).map((s) =>
+                  s.id === stepId ? { ...s, status: 'rejected', output: 'Rejected by user.' } : s
+                ),
+              }));
+              apiMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: 'User rejected this file modification. Do not retry the exact same change without asking.',
+              });
+            } else {
+              const committed = await commitPreparedMutation(prepared);
+              await onRefreshWorkspace();
+              updateAssistantMessage((m) => ({
+                ...m,
+                toolSteps: (m.toolSteps ?? []).map((s) =>
+                  s.id === stepId
+                    ? {
+                        ...s,
+                        status: 'approved',
+                        output: committed.output,
+                        checkpointId: committed.checkpointId,
+                      }
+                    : s
+                ),
+              }));
+              apiMessages.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: committed.output,
+              });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      updateAssistantMessage((m) => ({
+        ...m,
+        error: err instanceof Error ? err.message : 'Unexpected agent error',
+      }));
+    } finally {
+      setIsBusy(false);
+      setPendingApproval(null);
+    }
+  };
+
+  const handleAttachImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      const base64 = dataUrl.split(',')[1] || '';
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: file.name,
+          mimeType: file.type || 'image/jpeg',
+          dataBase64: base64,
+          previewUrl: dataUrl,
+          size: file.size,
+        },
+      ]);
+    }
+    e.target.value = '';
+  };
+
+  const handleAttachTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files) return;
+    for (const file of Array.from(files)) {
+      const text = await file.text();
+      const base64 = btoa(unescape(encodeURIComponent(text)));
+      setAttachments((prev) => [
+        ...prev,
+        {
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          name: file.name,
+          mimeType: file.type || 'text/plain',
+          dataBase64: base64,
+          size: file.size,
+        },
+      ]);
+    }
+    e.target.value = '';
+  };
+
+  const handleToggleVoiceRecord = async () => {
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : 'audio/mp4';
+      const recorder = new MediaRecorder(stream, { mimeType });
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        setIsTranscribing(true);
+        try {
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.readAsDataURL(blob);
+          });
+          const audioBase64 = dataUrl.split(',')[1] || '';
+          const res = await fetch('/api/audio/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              audioBase64,
+              mimeType,
+              languageHint: language,
+            }),
+          });
+          const data = (await res.json()) as { text?: string; error?: string };
+          if (res.ok && data.text) {
+            setInput((prev) => (prev ? `${prev} ${data.text}` : data.text!));
+          } else {
+            showToast(data.error || 'Voice transcription failed');
+          }
+        } catch {
+          showToast('Voice transcription failed');
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      showToast(
+        language === 'fa'
+          ? 'دسترسی میکروفون توسط مرورگر مجاز نشد'
+          : 'Microphone access was denied'
+      );
+    }
+  };
+
+  const handleUndoCheckpointById = async (checkpointId: string) => {
+    const cp = checkpoints.find((c) => c.id === checkpointId);
+    if (!cp) return;
+    await restoreCheckpoint(cp);
+    await onRefreshWorkspace();
+    showToast(t.agent.restoredToast);
+  };
+
+  return (
+    <div className="flex h-full min-h-0">
+      {/* Hidden multimodal inputs */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleAttachImage}
+        className="hidden"
+      />
+      <input
+        ref={textFileInputRef}
+        type="file"
+        accept=".txt,.md,.json,.ts,.tsx,.js,.jsx,.py,.css,.html,.yaml,.yml,.csv,.log"
+        multiple
+        onChange={handleAttachTextFile}
+        className="hidden"
+      />
+
+      {/* Main Agent Column */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {/* Compact Agent Control Bar (Model/Combo Selector + Plan/Build Mode + Checkpoints) */}
+        <div className="px-3 sm:px-5 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-2 overflow-x-auto">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowSessionsSheet(true)}
+              className="min-h-[40px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface-elevated)] whitespace-nowrap"
+            >
+              {t.agent.sessions} ({sessions.length})
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowRouteSheet(true)}
+              className="inline-flex items-center gap-1.5 min-h-[40px] max-w-[200px] sm:max-w-[260px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors"
+            >
+              <Layers className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span className="truncate">{activeRouteLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            </button>
+          </div>
+
+          {/* OpenCode / Antigravity Plan vs Build Mode Switch */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center p-0.5 rounded-xl bg-[var(--bg-surface-tonal)]">
+              {(['plan', 'build', 'off'] as AgentMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => onUpdateSession({ ...activeSession, agentMode: mode })}
+                  className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                    activeSession.agentMode === mode
+                      ? 'bg-[var(--accent)] text-[var(--accent-on)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {mode === 'plan'
+                    ? t.agent.modePlan
+                    : mode === 'build'
+                      ? t.agent.modeBuild
+                      : t.agent.modeOff}
+                </button>
+              ))}
+            </div>
+
+            {activeSession.agentMode === 'build' && (
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSession({
+                    ...activeSession,
+                    autoApproveBuild: !activeSession.autoApproveBuild,
+                  })
+                }
+                title={t.agent.autoApprove}
+                className={`hidden sm:inline-flex items-center gap-1.5 min-h-[38px] px-2.5 rounded-xl border text-xs font-medium whitespace-nowrap transition-colors ${
+                  activeSession.autoApproveBuild
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{t.agent.autoApproveShort}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowCheckpointsSheet(true)}
+              aria-label={t.agent.checkpoints}
+              className="xl:hidden inline-flex items-center gap-1 min-h-[38px] px-2.5 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] tabular-nums"
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>{checkpoints.length}</span>
+            </button>
+          </div>
+        </div>
+
+        {toast && (
+          <div className="px-4 py-2 bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium border-b border-[var(--border-hairline)]">
+            {toast}
+          </div>
+        )}
+
+        {/* Messages Stream */}
+        <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
+          <div className="max-w-3xl mx-auto space-y-6">
+            {activeSession.messages.length === 0 ? (
+              <div className="py-10 sm:py-16 space-y-7">
+                <div className="space-y-2.5 max-w-xl">
+                  <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
+                    <Terminal className="w-6 h-6" />
+                  </div>
+                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--text-primary)] text-balance">
+                    {t.agent.emptyTitle}
+                  </h1>
+                  <p className="text-sm sm:text-[15px] leading-7 text-[var(--text-secondary)]">
+                    {t.agent.emptyDesc}
+                  </p>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    {activeSession.agentMode === 'plan' ? t.agent.planHint : t.agent.buildHint}
+                  </p>
+                </div>
+
+                {/* Starter Agent Prompts */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {[t.agent.starter1, t.agent.starter2, t.agent.starter3].map((prompt, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => handleSend(prompt)}
+                      className="p-4 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-start text-sm leading-6 text-[var(--text-primary)] hover:border-[var(--accent)] transition-colors"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              activeSession.messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={
+                    msg.role === 'user'
+                      ? 'flex justify-end'
+                      : 'space-y-3'
+                  }
+                >
+                  {msg.role === 'user' ? (
+                    <div className="max-w-[88%] sm:max-w-[78%] rounded-3xl bg-[var(--bg-surface-tonal)] border border-[var(--border-hairline)] px-4 py-3 space-y-2.5">
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-2">
+                          {msg.attachments.map((att) =>
+                            att.previewUrl ? (
+                              <img
+                                key={att.id}
+                                src={att.previewUrl}
+                                alt={att.name}
+                                className="w-24 h-24 object-cover rounded-xl border border-[var(--border-hairline)]"
+                              />
+                            ) : (
+                              <div
+                                key={att.id}
+                                className="text-xs font-mono text-[var(--text-secondary)] bg-[var(--bg-surface)] px-2.5 py-1.5 rounded-lg"
+                              >
+                                {att.name}
+                              </div>
+                            )
+                          )}
+                        </div>
+                      )}
+                      {msg.content && (
+                        <p className="text-[15px] leading-7 text-[var(--text-primary)] whitespace-pre-wrap break-words">
+                          {msg.content}
+                        </p>
+                      )}
+                      {msg.mentionedFiles && msg.mentionedFiles.length > 0 && (
+                        <div className="text-[11px] font-mono text-[var(--accent)]" dir="ltr">
+                          {msg.mentionedFiles.join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {/* Tool Execution Timeline (OpenCode / Antigravity style) */}
+                      {msg.toolSteps && msg.toolSteps.length > 0 && (
+                        <div className="space-y-2.5">
+                          {msg.toolSteps.map((step) => {
+                            const isExpanded = Boolean(expandedSteps[step.id]);
+                            const isPendingThis =
+                              pendingApproval?.stepId === step.id &&
+                              step.status === 'awaiting_approval';
+
+                            return (
+                              <div
+                                key={step.id}
+                                className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] overflow-hidden"
+                              >
+                                <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    {step.status === 'running' ? (
+                                      <Loader2 className="w-3.5 h-3.5 text-[var(--accent)] animate-spin shrink-0" />
+                                    ) : step.status === 'approved' || step.status === 'completed' ? (
+                                      <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                                    ) : (
+                                      <FileCode2 className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                                    )}
+                                    <span className="font-mono font-semibold text-[var(--text-primary)]" dir="ltr">
+                                      {step.name}
+                                    </span>
+                                    {typeof step.args.path === 'string' && (
+                                      <span className="font-mono text-[var(--text-muted)] truncate" dir="ltr">
+                                        {step.args.path}
+                                      </span>
+                                    )}
+                                    {typeof step.args.query === 'string' && (
+                                      <span className="font-mono text-[var(--text-muted)] truncate" dir="ltr">
+                                        "{step.args.query}"
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--text-muted)]">
+                                    {step.savedTokens ? (
+                                      <span className="tabular-nums text-[var(--accent)]">
+                                        -{step.savedTokens} {t.common.tokens}
+                                      </span>
+                                    ) : null}
+
+                                    {step.checkpointId && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleUndoCheckpointById(step.checkpointId!)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--bg-surface-tonal)] text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-[var(--accent-on)] transition-colors"
+                                      >
+                                        <RotateCcw className="w-3 h-3" />
+                                        <span>{t.files.restore}</span>
+                                      </button>
+                                    )}
+
+                                    {step.output && !isPendingThis && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedSteps((prev) => ({
+                                            ...prev,
+                                            [step.id]: !prev[step.id],
+                                          }))
+                                        }
+                                        className="p-1 rounded-lg hover:bg-[var(--bg-surface-tonal)]"
+                                      >
+                                        {isExpanded ? (
+                                          <ChevronUp className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <ChevronDown className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Diff Preview & Human-in-the-Loop Approval Controls */}
+                                {step.diff && (isPendingThis || isExpanded) && (
+                                  <div className="px-3.5 pb-3.5 space-y-3">
+                                    {step.summary && (
+                                      <p className="text-xs text-[var(--text-secondary)]">
+                                        {step.summary}
+                                      </p>
+                                    )}
+                                    <DiffViewer diff={step.diff} />
+                                  </div>
+                                )}
+
+                                {isPendingThis && pendingApproval && (
+                                  <div className="px-3.5 py-3 border-t border-[var(--border-hairline)] bg-[var(--bg-surface-tonal)] flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-[var(--text-primary)]">
+                                      {t.agent.awaitingApproval}
+                                    </span>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => pendingApproval.resolve('reject')}
+                                        className="min-h-[40px] px-3.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-primary)] hover:text-red-500"
+                                      >
+                                        {t.agent.rejectChange}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => pendingApproval.resolve('approve_all')}
+                                        className="min-h-[40px] px-3.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)] text-xs font-medium text-[var(--accent)]"
+                                      >
+                                        {t.agent.approveAllSession}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => pendingApproval.resolve('approve')}
+                                        className="min-h-[40px] px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold"
+                                      >
+                                        {t.agent.approveChange}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {!isPendingThis && isExpanded && step.output && (
+                                  <pre
+                                    dir="ltr"
+                                    className="px-3.5 pb-3.5 pt-1 text-[11px] font-mono text-[var(--text-secondary)] max-h-56 overflow-auto whitespace-pre-wrap break-all border-t border-[var(--border-hairline)]"
+                                  >
+                                    {step.output}
+                                  </pre>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Assistant Markdown Answer */}
+                      {msg.content && (
+                        <div className="px-1">
+                          <MarkdownRenderer content={msg.content} />
+                        </div>
+                      )}
+
+                      {/* Error Message */}
+                      {msg.error && (
+                        <div className="p-3.5 rounded-2xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
+                          {msg.error}
+                        </div>
+                      )}
+
+                      {/* Unboxed Metadata Telemetry Line (Zero-Pill Discipline) */}
+                      {msg.routing && (
+                        <div
+                          dir="ltr"
+                          className="px-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)] font-mono tabular-nums"
+                        >
+                          <span>{msg.routing.providerName}</span>
+                          <span>·</span>
+                          <span>{msg.routing.model}</span>
+                          <span>·</span>
+                          <span>{msg.routing.latencyMs}ms</span>
+                          <span>·</span>
+                          <span>{msg.routing.totalTokens} tok</span>
+                          {msg.routing.fallbackUsed && (
+                            <>
+                              <span>·</span>
+                              <span className="text-[var(--accent)] font-sans">
+                                {t.agent.fallbackNotice}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+
+            {isBusy && !pendingApproval && (
+              <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] px-1">
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+                <span>{t.agent.runningTool}</span>
+              </div>
+            )}
+
+            <div ref={messagesEndRef} />
+          </div>
+        </div>
+
+        {/* Smart Composer Bar (with @mention & /slash popovers, Voice, Image & File) */}
+        <div className="px-3 sm:px-5 pt-2 pb-3 bg-[var(--bg-canvas)] border-t border-[var(--border-hairline)]">
+          <div className="max-w-3xl mx-auto relative">
+            {/* @file Mention Popover */}
+            {mentionMatch && mentionMatch.length > 0 && (
+              <div className="absolute bottom-full mb-2 inset-x-0 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-xl overflow-hidden z-30">
+                <div className="px-3.5 py-2 text-[11px] font-medium text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                  {t.agent.mentionFiles}
+                </div>
+                <div className="divide-y divide-[var(--border-hairline)] max-h-48 overflow-y-auto">
+                  {mentionMatch.map((f) => (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => insertMention(f.path)}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs hover:bg-[var(--bg-surface-tonal)] text-start"
+                    >
+                      <span className="font-mono text-[var(--text-primary)]" dir="ltr">
+                        {f.path}
+                      </span>
+                      <span className="text-[var(--text-muted)] tabular-nums">
+                        {f.size} B
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* /slash Command Popover */}
+            {slashMatch && slashMatch.length > 0 && (
+              <div className="absolute bottom-full mb-2 inset-x-0 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-xl overflow-hidden z-30">
+                <div className="px-3.5 py-2 text-[11px] font-medium text-[var(--text-muted)] border-b border-[var(--border-hairline)]">
+                  {t.agent.slashCommands}
+                </div>
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  {slashMatch.map((item) => (
+                    <button
+                      key={item.cmd}
+                      type="button"
+                      onClick={() => handleSlashCommand(item.cmd)}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-[var(--bg-surface-tonal)]"
+                    >
+                      <span className="font-mono font-semibold text-[var(--accent)]" dir="ltr">
+                        {item.cmd}
+                      </span>
+                      <span className="text-[var(--text-secondary)] truncate">
+                        {language === 'fa' ? item.fa : item.en}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Pending Attachments Strip */}
+            {attachments.length > 0 && (
+              <div className="flex items-center gap-2 mb-2 overflow-x-auto pb-1">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="relative flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs shrink-0"
+                  >
+                    {att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="w-8 h-8 rounded-lg object-cover"
+                      />
+                    ) : (
+                      <FileCode2 className="w-4 h-4 text-[var(--accent)]" />
+                    )}
+                    <span className="max-w-[120px] truncate">{att.name}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((x) => x.id !== att.id))
+                      }
+                      className="p-0.5 text-[var(--text-muted)] hover:text-red-500"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(isRecording || isTranscribing) && (
+              <div className="mb-2 px-3.5 py-2 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] text-xs font-medium flex items-center justify-between">
+                <span>{isRecording ? t.agent.recording : t.agent.transcribing}</span>
+                {isTranscribing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              </div>
+            )}
+
+            <div className="rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent)] transition-colors p-2">
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSend();
+                  }
+                }}
+                placeholder={t.agent.placeholder}
+                className="w-full px-3 pt-2 pb-1 bg-transparent text-[15px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none max-h-36"
+              />
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    aria-label={t.agent.attachImage}
+                    className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)] transition-colors"
+                  >
+                    <ImagePlus className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => textFileInputRef.current?.click()}
+                    aria-label={t.agent.attachFile}
+                    className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)] transition-colors"
+                  >
+                    <Paperclip className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleVoiceRecord}
+                    aria-label={t.agent.recordVoice}
+                    className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl transition-colors ${
+                      isRecording
+                        ? 'bg-red-500 text-white'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]'
+                    }`}
+                  >
+                    {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                  </button>
+                </div>
+
+                {isBusy ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      abortRef.current = true;
+                      if (pendingApproval) pendingApproval.resolve('reject');
+                    }}
+                    className="min-h-[42px] px-4 rounded-2xl bg-red-500/15 text-red-500 text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>{t.agent.stop}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleSend()}
+                    disabled={!input.trim() && attachments.length === 0}
+                    aria-label={t.agent.send}
+                    className="min-h-[42px] min-w-[42px] px-3.5 rounded-2xl bg-[var(--accent)] text-[var(--accent-on)] disabled:opacity-35 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-opacity"
+                  >
+                    <ArrowUp className="w-4 h-4" />
+                    <span className="hidden sm:inline">{t.agent.send}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Desktop XL Live Files & Checkpoints Inspector (OpenCode / Antigravity Multi-Column Presence) */}
+      <aside className="hidden xl:flex w-80 shrink-0 border-s border-[var(--border-hairline)] bg-[var(--bg-surface)] flex-col min-h-0">
+        <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
+          <span className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-2">
+            <FolderTree className="w-4 h-4 text-[var(--accent)]" />
+            <span>{t.agent.inspectorTitle}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onNavigateFiles}
+            className="text-xs text-[var(--accent)] hover:underline"
+          >
+            {t.nav.files}
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
+          {workspaceFiles.map((file) => (
+            <button
+              key={file.path}
+              type="button"
+              onClick={() => setInput((prev) => `${prev}${prev ? ' ' : ''}@${file.path} `)}
+              className="w-full px-4 py-2.5 text-start hover:bg-[var(--bg-surface-tonal)] transition-colors"
+            >
+              <div className="text-xs font-mono text-[var(--text-primary)] truncate" dir="ltr">
+                {file.path}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5">
+                {file.size} B {file.modifiedByAgent ? `· ${t.files.agentEdited}` : ''}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="border-t border-[var(--border-hairline)] p-4 space-y-2.5 max-h-64 overflow-y-auto">
+          <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-2">
+            <History className="w-4 h-4 text-[var(--accent)]" />
+            <span>{t.agent.checkpoints}</span>
+          </div>
+          {checkpoints.length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">{t.agent.noCheckpoints}</p>
+          ) : (
+            checkpoints.slice(0, 6).map((cp) => (
+              <div
+                key={cp.id}
+                className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-mono text-[var(--text-primary)] truncate" dir="ltr">
+                    {cp.path}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-muted)] truncate">
+                    {cp.summary}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleUndoCheckpointById(cp.id)}
+                  className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--accent)] hover:text-[var(--accent-on)]"
+                  title={t.agent.undoFile}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+
+      {/* Route / Model / Combo Picker Bottom Sheet */}
+      {showRouteSheet && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[82vh] overflow-y-auto rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 space-y-5 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {t.agent.selectRoute}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowRouteSheet(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-[var(--text-muted)]">
+                {t.router.tabCombos}
+              </div>
+              {combos.map((combo) => {
+                const selected =
+                  activeRoute.type === 'combo' && activeRoute.comboId === combo.id;
+                return (
+                  <button
+                    key={combo.id}
+                    type="button"
+                    onClick={() => {
+                      onSelectActiveRoute({ type: 'combo', comboId: combo.id });
+                      setShowRouteSheet(false);
+                    }}
+                    className={`w-full p-3.5 rounded-2xl border text-start transition-colors ${
+                      selected
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-tonal)]'
+                    }`}
+                  >
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
+                      {combo.name}
+                    </div>
+                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                      {combo.tiers.map((tier) => tier.model).join(' → ')}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-[var(--text-muted)]">
+                {t.router.tabProviders}
+              </div>
+              {providers.map((prov) => (
+                <div
+                  key={prov.id}
+                  className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-2"
+                >
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    {prov.name}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {prov.models.slice(0, 8).map((m) => {
+                      const selected =
+                        activeRoute.type === 'provider' &&
+                        activeRoute.providerId === prov.id &&
+                        activeRoute.model === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          dir="ltr"
+                          onClick={() => {
+                            onSelectActiveRoute({
+                              type: 'provider',
+                              providerId: prov.id,
+                              model: m,
+                            });
+                            setShowRouteSheet(false);
+                          }}
+                          className={`min-h-[34px] px-2.5 rounded-xl font-mono text-[11px] transition-colors ${
+                            selected
+                              ? 'bg-[var(--accent)] text-[var(--accent-on)] font-semibold'
+                              : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sessions Drawer Sheet */}
+      {showSessionsSheet && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[80vh] overflow-y-auto rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {t.agent.sessions}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  onCreateSession();
+                  setShowSessionsSheet(false);
+                }}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-on)] text-xs font-semibold"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t.agent.newSession}</span>
+              </button>
+            </div>
+
+            <div className="divide-y divide-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-2xl overflow-hidden">
+              {sessions.map((s) => (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    onSelectSession(s.id);
+                    setShowSessionsSheet(false);
+                  }}
+                  className={`p-3.5 flex items-center justify-between gap-2 cursor-pointer ${
+                    s.id === activeSession.id
+                      ? 'bg-[var(--accent-soft)]'
+                      : 'bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface-tonal)]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium text-[var(--text-primary)] truncate">
+                      {s.title}
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                      {s.messages.length} msg · {s.agentMode}
+                    </div>
+                  </div>
+                  {sessions.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSession(s.id);
+                      }}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowSessionsSheet(false)}
+              className="w-full min-h-[42px] rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)]"
+            >
+              {t.common.close}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Checkpoints Sheet */}
+      {showCheckpointsSheet && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[80vh] overflow-y-auto rounded-3xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {t.agent.checkpoints}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCheckpointsSheet(false)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {checkpoints.length === 0 ? (
+              <p className="text-sm text-[var(--text-muted)]">{t.agent.noCheckpoints}</p>
+            ) : (
+              <div className="space-y-2">
+                {checkpoints.map((cp) => (
+                  <div
+                    key={cp.id}
+                    className="p-3 rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-mono text-[var(--text-primary)] truncate" dir="ltr">
+                        {cp.path}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate">
+                        {cp.summary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUndoCheckpointById(cp.id)}
+                      className="min-h-[38px] px-3 rounded-xl bg-[var(--bg-surface-tonal)] text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      {t.files.restore}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
