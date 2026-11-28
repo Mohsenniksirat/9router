@@ -47,7 +47,6 @@ jobs:
 
       - name: Initialize Capacitor Android project
         run: |
-          npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7
           if [ ! -d "android" ]; then
             npx cap add android
           fi

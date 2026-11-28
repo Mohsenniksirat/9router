@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { getCopy } from '../i18n';
-import { dispatchDiscoverModels, dispatchProviderHealth } from '../lib/clientRouter';
+import { checkProviderHealth, discoverProviderModels } from '../lib/routerEngine';
 import { decryptSecret, encryptSecret, maskApiKey } from '../lib/cryptoVault';
 import { PROVIDER_PRESETS } from '../lib/storage';
 import type {
@@ -79,7 +79,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
     {
       id: `tier_${Date.now()}`,
       providerId: 'builtin-gemini',
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-2.5-flash',
       tierLabel: 'Tier 1',
     },
   ]);
@@ -198,13 +198,12 @@ export const RouterView: React.FC<RouterViewProps> = ({
     setTestingKeyId(pingId);
     try {
       const apiKey = effectiveKey ? await decryptSecret(effectiveKey.encryptedKey) : undefined;
-      const data = await dispatchProviderHealth({
+      const data = await checkProviderHealth({
         kind: provider.kind,
         baseUrl: provider.baseUrl,
         apiKey,
         customHeaders: provider.customHeaders,
         model: provider.defaultModel,
-        language,
       });
 
       onUpdateProviders(
@@ -262,12 +261,11 @@ export const RouterView: React.FC<RouterViewProps> = ({
     try {
       const firstKey = provider.keys.find((k) => k.enabled);
       const apiKey = firstKey ? await decryptSecret(firstKey.encryptedKey) : undefined;
-      const data = await dispatchDiscoverModels({
+      const data = await discoverProviderModels({
         kind: provider.kind,
         baseUrl: provider.baseUrl,
         apiKey,
         customHeaders: provider.customHeaders,
-        language,
       });
 
       if (!data.ok || !data.models.length) {
@@ -321,11 +319,10 @@ export const RouterView: React.FC<RouterViewProps> = ({
     setGwBusy(true);
     try {
       const cleanUrl = gwUrl.trim().replace(/\/+$/, '');
-      const data = await dispatchProviderHealth({
+      const data = await checkProviderHealth({
         kind: 'cloudflare-worker',
         baseUrl: cleanUrl,
         apiKey: gwToken.trim() || undefined,
-        language,
       });
 
       const discoveredModels =
@@ -508,6 +505,7 @@ export const RouterView: React.FC<RouterViewProps> = ({
             <div className="space-y-4">
               {providers.map((provider) => {
                 const isBuiltIn = provider.kind === 'built-in-gemini';
+                const hasConfiguredKey = provider.keys.some((k) => k.enabled);
                 const isActive =
                   activeRoute.type === 'provider' && activeRoute.providerId === provider.id;
                 const keyDraft = newKeyInput[provider.id] ?? { label: '', key: '' };
@@ -523,9 +521,17 @@ export const RouterView: React.FC<RouterViewProps> = ({
                           <h3 className="text-base font-semibold text-[var(--text-primary)]">
                             {provider.name}
                           </h3>
-                          <span className="text-xs text-[var(--text-muted)]">
+                          <span
+                            className={`text-xs ${
+                              isBuiltIn && !hasConfiguredKey
+                                ? 'text-amber-500 font-medium'
+                                : 'text-[var(--text-muted)]'
+                            }`}
+                          >
                             {isBuiltIn
-                              ? `· ${t.router.builtInBadge}`
+                              ? hasConfiguredKey
+                                ? `· ${t.router.builtInBadge} · ${provider.models.length} models`
+                                : `· ${t.router.notConfigured}`
                               : `· ${provider.models.length} models`}
                           </span>
                         </div>
@@ -595,39 +601,37 @@ export const RouterView: React.FC<RouterViewProps> = ({
                           </span>
                         </button>
 
-                        {!isBuiltIn && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => handleDiscoverModels(provider)}
-                              disabled={discoveringProvId === provider.id}
-                              className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]"
-                            >
-                              <RefreshCw
-                                className={`w-3.5 h-3.5 ${
-                                  discoveringProvId === provider.id ? 'animate-spin' : ''
-                                }`}
-                              />
-                              <span>{t.router.discoverModels}</span>
-                            </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDiscoverModels(provider)}
+                          disabled={discoveringProvId === provider.id}
+                          className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-xl border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              discoveringProvId === provider.id ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>{t.router.discoverModels}</span>
+                        </button>
 
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onUpdateProviders(providers.filter((p) => p.id !== provider.id));
-                                if (isActive) {
-                                  onSelectActiveRoute({
-                                    type: 'combo',
-                                    comboId: combos[0]?.id || 'combo-smart-auto',
-                                  });
-                                }
-                              }}
-                              aria-label={t.router.deleteProvider}
-                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--bg-surface-tonal)]"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </>
+                        {!isBuiltIn && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateProviders(providers.filter((p) => p.id !== provider.id));
+                              if (isActive) {
+                                onSelectActiveRoute({
+                                  type: 'combo',
+                                  comboId: combos[0]?.id || 'combo-smart-auto',
+                                });
+                              }
+                            }}
+                            aria-label={t.router.deleteProvider}
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-[var(--text-muted)] hover:text-red-500 hover:bg-[var(--bg-surface-tonal)]"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         )}
                       </div>
                     </div>
@@ -644,9 +648,8 @@ export const RouterView: React.FC<RouterViewProps> = ({
                       </div>
                     )}
 
-                    {/* External Provider Key Pool (Never rendered for server-managed Built-in Gemini) */}
-                    {!isBuiltIn && (
-                      <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
+                    {/* Provider Key Pool (Honest BYOK for Gemini and all external/custom providers) */}
+                    <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <span className="font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
                             <KeyRound className="w-3.5 h-3.5 text-[var(--accent)]" />
@@ -803,7 +806,6 @@ export const RouterView: React.FC<RouterViewProps> = ({
                           </button>
                         </div>
                       </div>
-                    )}
                   </div>
                 );
               })}

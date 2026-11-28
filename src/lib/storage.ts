@@ -80,15 +80,15 @@ export function getDefaultProviders(): ProviderConfig[] {
   return [
     {
       id: 'builtin-gemini',
-      name: '9Router Gemini (Built-in)',
+      name: 'Google Gemini (BYOK)',
       kind: 'built-in-gemini',
-      models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
-      defaultModel: 'gemini-4-hydrogen',
-      keyStrategy: 'priority',
+      models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+      defaultModel: 'gemini-2.5-flash',
+      keyStrategy: 'round-robin',
       roundRobinIndex: 0,
       keys: [],
       enabled: true,
-      notes: 'Server-managed Gemini channel with full vision, audio & file agent tool support.',
+      notes: 'Direct Google Gemini API (BYOK — add your own Gemini API key to activate).',
     },
   ];
 }
@@ -98,20 +98,20 @@ export function getDefaultCombos(): ComboConfig[] {
     {
       id: 'combo-smart-auto',
       name: 'Smart Auto Fallback',
-      description: 'Primary Gemini 4 Hydrogen with automatic failover to ultra-fast Flash Lite.',
+      description: 'Primary Gemini 2.5 Flash with automatic failover to Gemini 2.0 Flash.',
       strategy: 'fallback-chain',
       roundRobinIndex: 0,
       tiers: [
         {
           id: 'tier-1',
           providerId: 'builtin-gemini',
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash',
           tierLabel: 'Tier 1 · Primary',
         },
         {
           id: 'tier-2',
           providerId: 'builtin-gemini',
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-2.0-flash',
           tierLabel: 'Tier 2 · Fast Fallback',
         },
       ],

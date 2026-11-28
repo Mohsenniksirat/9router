@@ -34,7 +34,12 @@ import {
   READ_ONLY_TOOLS,
   type PreparedMutation,
 } from '../lib/agentTools';
-import { dispatchRouterChat, hasLocalBackend } from '../lib/clientRouter';
+import {
+  routeChatRequest,
+  transcribeAudioWithProvider,
+  type IncomingMessage,
+  type RouteAttemptLog,
+} from '../lib/routerEngine';
 import { decryptSecret } from '../lib/cryptoVault';
 import {
   exportWorkspaceAsZip,
@@ -303,6 +308,26 @@ export const AgentView: React.FC<AgentViewProps> = ({
     setInput((prev) => prev.replace(/@[^\s@]*$/, `@${path} `));
   };
 
+  // Resolve active OpenAI-compatible provider for direct client-side /audio/transcriptions
+  const activeTranscriptionProvider = useMemo(() => {
+    const isOpenAICompatWithUrl = (p: ProviderConfig | undefined) =>
+      Boolean(p && p.enabled && p.kind !== 'built-in-gemini' && p.baseUrl?.trim());
+
+    if (activeRoute.type === 'provider') {
+      const p = providers.find((x) => x.id === activeRoute.providerId);
+      return isOpenAICompatWithUrl(p) ? p! : null;
+    }
+    const combo = combos.find((c) => c.id === activeRoute.comboId) ?? combos[0];
+    if (!combo) return null;
+    for (const tier of combo.tiers) {
+      const p = providers.find((x) => x.id === tier.providerId);
+      if (isOpenAICompatWithUrl(p)) return p!;
+    }
+    return null;
+  }, [activeRoute, combos, providers]);
+
+  const canTranscribe = Boolean(activeTranscriptionProvider);
+
   const buildTargetsForRequest = async () => {
     const now = Date.now();
     const list = providersRef.current;
@@ -311,17 +336,8 @@ export const AgentView: React.FC<AgentViewProps> = ({
       const prov = list.find((p) => p.id === providerId && p.enabled);
       if (!prov) return null;
 
-      if (prov.kind === 'built-in-gemini') {
-        return {
-          providerId: prov.id,
-          providerName: prov.name,
-          kind: prov.kind,
-          model: model || prov.defaultModel,
-          keys: [],
-        };
-      }
-
       // Order keys according to provider strategy (Round-Robin vs Priority) and skip active cooldowns
+      // Applies uniformly to built-in-gemini (honest BYOK) and all external/custom providers
       const enabledKeys = prov.keys.filter((k) => k.enabled);
       const healthy = enabledKeys.filter((k) => !k.cooldownUntil || k.cooldownUntil <= now);
       const ordered = healthy.length > 0 ? healthy : enabledKeys;
@@ -381,11 +397,6 @@ export const AgentView: React.FC<AgentViewProps> = ({
       if (resolved) targets.push(resolved);
     }
 
-    // Guarantee Built-in Gemini as final safety net if everything else was removed
-    if (targets.length === 0) {
-      const builtIn = await resolveProviderTarget('builtin-gemini', 'gemini-4-hydrogen');
-      if (builtIn) targets.push(builtIn);
-    }
     return targets;
   };
 
@@ -607,7 +618,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
     };
 
     // Build LLM conversation history for the multi-step agent loop
-    const apiMessages: Array<Record<string, unknown>> = activeSession.messages
+    const apiMessages: IncomingMessage[] = activeSession.messages
       .slice(-14)
       .map((m) => ({
         role: m.role,
@@ -647,20 +658,24 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         if (abortRef.current) break;
 
         const targets = await buildTargetsForRequest();
-        const data = await dispatchRouterChat({
-          targets,
-          messages: apiMessages,
-          systemInstruction: buildSystemInstruction(currentSession.agentMode),
-          agentMode: currentSession.agentMode,
-          language,
-        });
-
-        if (data.attempts) {
-          applyAttemptTelemetryToProviders(data.attempts);
-        }
-
-        if (!data.ok) {
-          const errText = data.error || 'Routing request failed';
+        let data;
+        try {
+          data = await routeChatRequest({
+            targets,
+            messages: apiMessages,
+            systemInstruction: buildSystemInstruction(currentSession.agentMode),
+            agentMode: currentSession.agentMode,
+          });
+        } catch (routeErr) {
+          const errAttempts =
+            typeof routeErr === 'object' && routeErr !== null && 'attempts' in routeErr
+              ? ((routeErr as { attempts?: RouteAttemptLog[] }).attempts ?? [])
+              : [];
+          if (errAttempts.length > 0) {
+            applyAttemptTelemetryToProviders(errAttempts);
+          }
+          const errText =
+            routeErr instanceof Error ? routeErr.message : 'Routing request failed';
           updateAssistantMessage((m) => ({
             ...m,
             error: errText,
@@ -672,7 +687,7 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
             providerName: targets[0]?.providerName ?? 'Router',
             model: targets[0]?.model ?? 'unknown',
             success: false,
-            fallbackTriggered: (data.attempts?.length ?? 0) > 1,
+            fallbackTriggered: errAttempts.length > 1,
             latencyMs: 0,
             promptTokens: 0,
             completionTokens: 0,
@@ -682,6 +697,10 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           break;
         }
 
+        if (data.attempts) {
+          applyAttemptTelemetryToProviders(data.attempts);
+        }
+
         const attempts = data.attempts ?? [];
         const fallbackUsed = attempts.length > 1;
         const usage = data.usage ?? { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -689,9 +708,9 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         onLogUsage({
           id: `log_${Date.now()}_${stepIdx}`,
           timestamp: Date.now(),
-          providerId: data.providerId || 'builtin-gemini',
-          providerName: data.providerName || 'Gemini',
-          model: data.model || 'gemini-4-hydrogen',
+          providerId: data.providerId,
+          providerName: data.providerName,
+          model: data.model,
           success: true,
           fallbackTriggered: fallbackUsed,
           latencyMs: data.latencyMs ?? 0,
@@ -706,8 +725,8 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
           ...m,
           content: data.text ? (m.content ? `${m.content}\n\n${data.text}` : data.text) : m.content,
           routing: {
-            providerName: data.providerName || 'Gemini',
-            model: data.model || 'gemini-4-hydrogen',
+            providerName: data.providerName,
+            model: data.model,
             latencyMs: data.latencyMs ?? 0,
             promptTokens: (m.routing?.promptTokens ?? 0) + usage.promptTokens,
             completionTokens: (m.routing?.completionTokens ?? 0) + usage.completionTokens,
@@ -931,6 +950,13 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
       return;
     }
 
+    if (!activeTranscriptionProvider || !activeTranscriptionProvider.baseUrl) {
+      showToast(t.agent.micUnavailable);
+      return;
+    }
+
+    const transcribeProv = activeTranscriptionProvider;
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mimeType = MediaRecorder.isTypeSupported('audio/webm')
@@ -946,38 +972,29 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
         setIsTranscribing(true);
         try {
-          const dataUrl = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.readAsDataURL(blob);
+          const enabledKey = transcribeProv.keys.find((k) => k.enabled);
+          const apiKey = enabledKey ? await decryptSecret(enabledKey.encryptedKey) : undefined;
+          const result = await transcribeAudioWithProvider({
+            baseUrl: transcribeProv.baseUrl!,
+            apiKey,
+            customHeaders: transcribeProv.customHeaders,
+            audioBlob: blob,
+            mimeType,
+            languageHint: language,
           });
-          const audioBase64 = dataUrl.split(',')[1] || '';
-          const backendReady = await hasLocalBackend();
-          if (!backendReady) {
+          if (result.text) {
+            setInput((prev) => (prev ? `${prev} ${result.text}` : result.text));
+          } else {
             showToast(
               language === 'fa'
-                ? 'تبدیل صوت به متن در حالت آفلاین APK در دسترس نیست؛ از تایپ صوتی کیبورد اندروید استفاده کنید.'
-                : 'Server audio transcription is unavailable in standalone APK; use Android keyboard voice typing.'
+                ? 'متنی از فایل صوتی استخراج نشد'
+                : 'No transcription text returned'
             );
-            return;
           }
-          const res = await fetch('/api/audio/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              audioBase64,
-              mimeType,
-              languageHint: language,
-            }),
-          });
-          const data = (await res.json()) as { text?: string; error?: string };
-          if (res.ok && data.text) {
-            setInput((prev) => (prev ? `${prev} ${data.text}` : data.text!));
-          } else {
-            showToast(data.error || 'Voice transcription failed');
-          }
-        } catch {
-          showToast('Voice transcription failed');
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Voice transcription failed'
+          );
         } finally {
           setIsTranscribing(false);
         }
@@ -1512,8 +1529,10 @@ Current workspace files:\n${fileList || '(empty)'}\n${langHint}`;
                   <button
                     type="button"
                     onClick={handleToggleVoiceRecord}
-                    aria-label={t.agent.recordVoice}
-                    className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl transition-colors ${
+                    disabled={!canTranscribe && !isRecording}
+                    aria-label={canTranscribe || isRecording ? t.agent.recordVoice : t.agent.micUnavailable}
+                    title={canTranscribe || isRecording ? t.agent.recordVoice : t.agent.micUnavailable}
+                    className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
                       isRecording
                         ? 'bg-red-500 text-white'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-tonal)]'
