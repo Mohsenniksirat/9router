@@ -57,6 +57,34 @@ export class VaultDecryptError extends Error {
 /** In-memory unlocked master password for the active session only (cleared on cold start). */
 let unlockedMasterPassword: string | null = null;
 
+export interface VaultSeedStoreAdapter {
+  isNative(): boolean;
+  getNativeSeed(key: string): Promise<string | null>;
+  setNativeSeed(key: string, value: string): Promise<void>;
+  removeNativeSeed(key: string): Promise<void>;
+}
+
+const defaultSeedStoreAdapter: VaultSeedStoreAdapter = {
+  isNative: () => Capacitor.isNativePlatform(),
+  getNativeSeed: async (key: string) => {
+    const { value } = await SecureStoragePlugin.get({ key });
+    return value ?? null;
+  },
+  setNativeSeed: async (key: string, value: string) => {
+    await SecureStoragePlugin.set({ key, value });
+  },
+  removeNativeSeed: async (key: string) => {
+    await SecureStoragePlugin.remove({ key });
+  },
+};
+
+let seedStoreAdapter: VaultSeedStoreAdapter = defaultSeedStoreAdapter;
+
+/** Test-only hook to stub Capacitor platform detection and SecureStoragePlugin in Node tests. */
+export function setVaultSeedStoreForTests(adapter: VaultSeedStoreAdapter | null): void {
+  seedStoreAdapter = adapter ?? defaultSeedStoreAdapter;
+}
+
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -126,7 +154,7 @@ export function getVaultStorageBackendLabel():
   | 'android-keystore'
   | 'web-local-storage' {
   if (getVaultMode() === 'master-password') return 'master-password';
-  return Capacitor.isNativePlatform() ? 'android-keystore' : 'web-local-storage';
+  return seedStoreAdapter.isNative() ? 'android-keystore' : 'web-local-storage';
 }
 
 export function getVaultMigrationWarnings(): string[] {
@@ -230,9 +258,9 @@ async function decryptWithPassword(payload: string, password: string): Promise<s
 }
 
 async function readNativeSeed(): Promise<Uint8Array | null> {
-  if (!Capacitor.isNativePlatform()) return null;
+  if (!seedStoreAdapter.isNative()) return null;
   try {
-    const { value } = await SecureStoragePlugin.get({ key: NATIVE_SECURE_SEED_KEY });
+    const value = await seedStoreAdapter.getNativeSeed(NATIVE_SECURE_SEED_KEY);
     if (!value) return null;
     const bytes = fromBase64(value);
     return bytes.length === 32 ? bytes : null;
@@ -243,10 +271,10 @@ async function readNativeSeed(): Promise<Uint8Array | null> {
 
 async function writeNativeSeed(bytes: Uint8Array): Promise<void> {
   const encoded = toBase64(bytes);
-  await SecureStoragePlugin.set({ key: NATIVE_SECURE_SEED_KEY, value: encoded });
+  await seedStoreAdapter.setNativeSeed(NATIVE_SECURE_SEED_KEY, encoded);
   // Verify readback to guarantee Android Keystore persisted the seed safely
-  const readback = await SecureStoragePlugin.get({ key: NATIVE_SECURE_SEED_KEY });
-  if (readback.value !== encoded) {
+  const readback = await seedStoreAdapter.getNativeSeed(NATIVE_SECURE_SEED_KEY);
+  if (readback !== encoded) {
     throw new Error('SecureStorage seed verification failed.');
   }
 }
@@ -274,7 +302,7 @@ function getOrCreateWebSeed(): Uint8Array {
 }
 
 async function getOrCreateActiveDeviceSeed(): Promise<Uint8Array> {
-  if (Capacitor.isNativePlatform()) {
+  if (seedStoreAdapter.isNative()) {
     const existing = await readNativeSeed();
     if (existing) return existing;
     const fresh = new Uint8Array(32);
@@ -287,9 +315,9 @@ async function getOrCreateActiveDeviceSeed(): Promise<Uint8Array> {
 
 async function wipeDeviceSeeds(): Promise<void> {
   localStorage.removeItem(LEGACY_DEVICE_SEED_KEY);
-  if (Capacitor.isNativePlatform()) {
+  if (seedStoreAdapter.isNative()) {
     try {
-      await SecureStoragePlugin.remove({ key: NATIVE_SECURE_SEED_KEY });
+      await seedStoreAdapter.removeNativeSeed(NATIVE_SECURE_SEED_KEY);
     } catch {
       // Seed may not exist; safe to ignore
     }
@@ -414,7 +442,7 @@ export async function migrateVaultOnStartup(
   if (meta.mode === 'master-password') {
     return { migrated: false, warnings: meta.migrationWarnings ?? [] };
   }
-  if (!Capacitor.isNativePlatform()) {
+  if (!seedStoreAdapter.isNative()) {
     return { migrated: false, warnings: meta.migrationWarnings ?? [] };
   }
 
@@ -569,7 +597,7 @@ export async function enableMasterPassword(
     version: 2,
     mode: 'master-password',
     verifier,
-    nativeSeedMigrated: Capacitor.isNativePlatform(),
+    nativeSeedMigrated: seedStoreAdapter.isNative(),
     migrationWarnings: [],
   });
   await wipeDeviceSeeds();
@@ -631,7 +659,7 @@ export async function changeMasterPassword(
     version: 2,
     mode: 'master-password',
     verifier,
-    nativeSeedMigrated: Capacitor.isNativePlatform(),
+    nativeSeedMigrated: seedStoreAdapter.isNative(),
     migrationWarnings: [],
   });
   await wipeDeviceSeeds();
@@ -700,7 +728,7 @@ export async function disableMasterPassword(
   writeVaultMetadata({
     version: 2,
     mode: 'device-seed',
-    nativeSeedMigrated: Capacitor.isNativePlatform(),
+    nativeSeedMigrated: seedStoreAdapter.isNative(),
     migrationWarnings: [],
   });
 

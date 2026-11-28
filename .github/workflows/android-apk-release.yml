@@ -1,24 +1,71 @@
-name: Build & Release Android APK
+name: CI & Signed Android Release APK
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v1.0.3)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.3'
 
 permissions:
   contents: write
 
 jobs:
-  build-android-apk:
+  verify:
+    name: Lint, Test & Build
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Typecheck (lint)
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build production web bundle
+        run: npm run build
+
+  build-android-apk:
+    name: Build & Sign Release APK
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate required signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$ANDROID_KEYSTORE_BASE64" ] && MISSING="$MISSING ANDROID_KEYSTORE_BASE64"
+          [ -z "$ANDROID_KEY_ALIAS" ] && MISSING="$MISSING ANDROID_KEY_ALIAS"
+          [ -z "$ANDROID_KEYSTORE_PASSWORD" ] && MISSING="$MISSING ANDROID_KEYSTORE_PASSWORD"
+          [ -z "$ANDROID_KEY_PASSWORD" ] && MISSING="$MISSING ANDROID_KEY_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required Android release signing secret(s):$MISSING. Add them under Repository Settings -> Secrets and variables -> Actions. Refusing to fall back to a debug APK."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -33,12 +80,20 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Configure preinstalled Android SDK
+      - name: Configure preinstalled Android SDK & build-tools
         run: |
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+          BUILD_TOOLS_DIR="$(ls -d "$SDK_ROOT"/build-tools/* | sort -V | tail -n 1)"
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ] || [ ! -x "$BUILD_TOOLS_DIR/zipalign" ] || [ ! -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            echo "::error::Could not locate zipalign, apksigner, and aapt2 in $SDK_ROOT/build-tools"
+            exit 1
+          fi
+          echo "ANDROID_BUILD_TOOLS=$BUILD_TOOLS_DIR" >> "$GITHUB_ENV"
+          echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
 
       - name: Install dependencies & build web bundle
         run: |
@@ -52,34 +107,114 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Build Android APK
+      - name: Patch versionName & versionCode from release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          VERSION_NAME="${RELEASE_TAG#v}"
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Derived versionName is empty from tag '$RELEASE_TAG'"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "Patching android/app/build.gradle -> versionName=$VERSION_NAME, versionCode=$VERSION_CODE"
+          VERSION_NAME="$VERSION_NAME" VERSION_CODE="$VERSION_CODE" node -e '
+            const fs = require("fs");
+            const gradlePath = "android/app/build.gradle";
+            let content = fs.readFileSync(gradlePath, "utf8");
+            if (!/versionCode\s+\d+/.test(content) || !/versionName\s+"[^"]*"/.test(content)) {
+              throw new Error("Could not find versionCode/versionName in android/app/build.gradle");
+            }
+            content = content
+              .replace(/versionCode\s+\d+/, `versionCode ${process.env.VERSION_CODE}`)
+              .replace(/versionName\s+"[^"]*"/, `versionName "${process.env.VERSION_NAME}"`);
+            fs.writeFileSync(gradlePath, content, "utf8");
+          '
+
+      - name: Decode release keystore outside repository tree
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          KEYSTORE_PATH="$(mktemp /tmp/9router-release-XXXXXX.keystore)"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded keystore file is empty. Check ANDROID_KEYSTORE_BASE64 secret."
+            rm -f "$KEYSTORE_PATH"
+            exit 1
+          fi
+          chmod 600 "$KEYSTORE_PATH"
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build unsigned release APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
-      - name: Prepare APK artifact
+      - name: Zipalign, sign, and verify release APK
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          mkdir -p release-artifacts
-          cp android/app/build/outputs/apk/debug/app-debug.apk release-artifacts/9Router-Android.apk
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            echo "::error::Expected unsigned release APK not found at $UNSIGNED_APK"
+            exit 1
+          fi
 
-      - name: Upload APK build artifact
+          mkdir -p release-artifacts
+          ALIGNED_APK="/tmp/9router-release-aligned-${GITHUB_RUN_ID}.apk"
+          SIGNED_APK="release-artifacts/9Router-Android.apk"
+
+          zipalign -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          apksigner sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          echo "=== apksigner verify --print-certs ==="
+          apksigner verify --verbose --print-certs "$SIGNED_APK"
+
+          echo "=== aapt2 dump badging (package version proof) ==="
+          aapt2 dump badging "$SIGNED_APK" | grep -E "^package:"
+
+          rm -f "$ALIGNED_APK"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: |
+          if [ -n "${KEYSTORE_PATH:-}" ] && [ -f "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+          fi
+
+      - name: Upload signed APK build artifact
         uses: actions/upload-artifact@v4
         with:
           name: 9Router-Android-APK
           path: release-artifacts/9Router-Android.apk
 
-      - name: Create GitHub Release with APK
+      - name: Create GitHub Release with signed APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
-          name: "9Router Android ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "9Router Android ${{ env.RELEASE_TAG }}"
           draft: false
           prerelease: false
           files: |
             release-artifacts/9Router-Android.apk
           body: |
-            ## 9Router Android APK Release
-            Installable Android build packaged from the 9Router Android web PWA.
+            ## 9Router Android ${{ env.RELEASE_TAG }} (Signed Release APK)
+
+            Signed Android release APK (`versionName` `${{ env.VERSION_NAME }}`, `versionCode` `${{ github.run_number }}`).
+
+            > **Upgrading from an older debug APK?** Android requires a one-time uninstall of the previous debug build before installing this signed release APK because the signing certificate changed.
+
             - Developer: [Mohsen Niksirat](https://github.com/mohsen-niksirat)
             - Telegram Channel: [MyLeitner](https://t.me/MyLeitner)

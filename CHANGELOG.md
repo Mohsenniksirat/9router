@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to **9Router Android** are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Signed Release APK Pipeline (CI)**: Replaced debug APK releases with a signed release workflow using `assembleRelease`, `zipalign`, `apksigner sign`, `apksigner verify --print-certs`, and `aapt2 dump badging` verification. Fails clearly if any signing secret is missing and never falls back to a debug APK.
+- **Tag-Driven Android Versioning**: Automatically sets `versionName` from the Git tag (stripping leading `v`) and `versionCode` from `GITHUB_RUN_NUMBER` in the CI-generated `android/app/build.gradle`.
+- **Unit Test Suite (`npm test`)**: Added Node built-in test runner suite via `tsx --test tests/*.test.ts` covering `diffUtils.computeLineDiff`, `workspaceStorage.normalizeWorkspacePathStrict`, and `cryptoVault` (PBKDF2 round-trip, wrong-password lock/decrypt errors, and legacy `aes:` payload decryption).
+- **CI Quality Gate**: Runs `npm run lint`, `npm test`, and `npm run build` on every push to `main` and as a required prerequisite before building tagged APKs.
+- **Documentation & Repo Hygiene**: Added `README.md` and `CHANGELOG.md`, removed the committed `9router-android-release.zip` artifact, expanded `.gitignore` (`*.zip`, `*.keystore`, `release.keystore`, `android/`), and updated `package.json` to `9router-android` (`1.0.2`).
+
+## [1.0.2] - Stage 2: Native Filesystem Workspace & Hardened Key Vault
+
+### Added
+- **Unified Workspace Storage (`WorkspaceBackend`)**: Real Android filesystem storage under `Documents/9Router` via `@capacitor/filesystem` on native builds, with unchanged IndexedDB fallback on web.
+- **Native File Import**: Uses `@capawesome/capacitor-file-picker` on native Android and removes all `showDirectoryPicker` reliance from the native path.
+- **Strict Path Traversal Guard**: Rejects `..` escapes, null bytes, URL schemes, and drive prefixes across agent tools, file creation, and ZIP imports.
+- **One-Time Non-Destructive File Migration**: Prompts on first native launch to copy existing IndexedDB files into `Documents/9Router` without deleting the IndexedDB copy.
+- **Two-Layer Key Vault**: Stores native device seeds in Android Keystore via `capacitor-secure-storage-plugin@^0.12.0` and adds optional PBKDF2-HMAC-SHA-256 (310,000 iterations, random 16-byte salt) master-password protection with cold-start unlock and lossless migrations.
+
+## [1.0.1] - Stage 1: Client-Side Routing Engine
+
+### Changed
+- **Direct Client-Side Engine (`src/lib/routerEngine.ts`)**: Replaced all `/api/*` server fetches in `AgentView` and `RouterView` with direct client-side provider calls so chat, tool calling, health checks, model discovery, and audio transcription work inside the standalone APK with no backend server.
+- **Honest BYOK Gemini**: Removed silent server `GEMINI_API_KEY` fallback; built-in Gemini now uses the user's own locally encrypted key like every other provider.
+- **Capacitor 7 & CI Fixes**: Pinned `@capacitor/core`, `@capacitor/cli`, and `@capacitor/android` (`^7`) in `package.json` and fixed Android SDK setup in GitHub Actions.
+
+## [1.0.0] - Initial Capacitor Android Build
+
+### Added
+- Initial **9Router Android** React 19 + Vite + TypeScript + Tailwind + Capacitor 7 mobile PWA and Android APK wrapper.
+- Multi-provider router with key pools, Round-Robin/Priority strategies, and multi-tier fallback Combos.
+- Coding agent with Plan (read-only) and Build modes, line-diff approval cards, file checkpoints/undo, `@mentions`, `/slash` commands, and prompt history.
+- Bilingual Persian (RTL) and English (LTR) Material You UI with light/dark themes and About section.
